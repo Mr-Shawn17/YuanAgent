@@ -16,116 +16,39 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
-from time import perf_counter
-from typing import Any, cast
+from typing import Any
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
-from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
 from app.agents.builder import thread_config
 from app.agents.state import initial_state_fields
 from app.api.deps import get_runtime
-from app.api.graph_aggregator import ExecutionGraphAggregator
-from app.api.routes_sessions import WORKSPACE_META_KEY
-from app.api.runtime import AgentRuntime, make_web_approval
+from app.api.run_support import (
+    close_run,
+    error_payload,
+    finish_run,
+    make_web_approval,
+    open_run,
+    schedule_post_run,
+    text_of,
+)
+from app.api.runtime import AgentRuntime
 from app.api.schemas import ApproveRequest, ChatRequest
 from app.api.sse import SSE_HEADERS, sse_event, with_heartbeat
 from app.core.errors import AppError, InputValidationError, NotFoundError
-from app.core.events import AgentEvent, EventBus, make_event_logger
 from app.core.logging import get_logger
-from app.db.message_sync import persist_new_messages
 from app.db.models import ROLE_ASSISTANT, ROLE_USER
 from app.db.session_repo import SessionRepo
 from app.intent.config import load_intent_config
 from app.intent.gate import GATE_HISTORY_LIMIT, IntentGateResult, run_intent_gate
 from app.middleware.telemetry import usage_of
-from app.observability import make_callbacks
 
 logger = get_logger(__name__)
 router = APIRouter()
-
-
-def text_of(content: Any) -> str:
-    """从消息 content（str 或多模态块列表）里提取纯文本。"""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and isinstance(block.get("text"), str):
-                parts.append(block["text"])
-        return "".join(parts)
-    return ""
-
-
-async def _load_session_workspace(runtime: AgentRuntime, session_id: str) -> str:
-    """读会话绑定的工作目录；数据库不可用 / 会话不存在 / 未绑定 返回空串。"""
-    if runtime.database is None or not session_id:
-        return ""
-    try:
-        async with runtime.database.session() as session:
-            record = await SessionRepo(session).get_session(session_id)
-            if record is None:
-                return ""
-            meta = record.meta or {}
-            return str(meta.get(WORKSPACE_META_KEY, "")) if isinstance(meta, dict) else ""
-    except Exception:
-        logger.warning("load_session_workspace_failed", session_id=session_id, exc_info=True)
-        return ""
-
-
-def error_payload(exc: Exception) -> dict[str, Any]:
-    """异常 → {"code","message","status"}；AppError 保留原始语义，其余归为内部错误。"""
-    if isinstance(exc, AppError):
-        return {"code": exc.code, "message": exc.message, "status": exc.status_code}
-    logger.error("chat_stream_failed", exc_info=exc)
-    return {
-        "code": "internal_error",
-        "message": str(exc) or type(exc).__name__,
-        "status": 500,
-    }
-
-
-async def schedule_post_run(
-    runtime: AgentRuntime,
-    agent: Any,
-    config: dict[str, Any],
-    *,
-    before_messages: list[Any] | None = None,
-    usage: dict[str, int] | None = None,
-    execution_graph: dict[str, Any] | None = None,
-) -> None:
-    """轮次成功结束后从 checkpoint 取全量消息，调度后台记忆抽取 + 同步业务表 messages。
-
-    失败只记日志：副本写入与记忆抽取都不影响 checkpoint 权威数据。
-    """
-    try:
-        state = await agent.aget_state(cast(RunnableConfig, config))
-    except Exception:
-        logger.warning("post_run_state_failed", exc_info=True)
-        return
-    messages = list((getattr(state, "values", None) or {}).get("messages") or [])
-    runtime.schedule_extraction(messages)
-
-    # 同步业务表 messages（冗余副本）：diff 本轮新增后写入
-    usage = usage or {"in": 0, "out": 0}
-    thread_id = str((cast(RunnableConfig, config).get("configurable") or {}).get("thread_id", ""))
-    await persist_new_messages(
-        runtime.database,
-        session_id=thread_id,
-        user_id=runtime.user_id,
-        before_messages=list(before_messages or []),
-        after_messages=messages,
-        tokens_in=usage.get("in", 0),
-        tokens_out=usage.get("out", 0),
-        execution_graph=execution_graph,
-    )
 
 
 def _translate_event(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -259,40 +182,12 @@ async def _stream_run(
     事件双通道：EventBus（工具/审批/引用等业务事件）走内存队列，
     agent.astream(stream_mode=["messages","updates"]) 走 token 流与 interrupt 检测；
     业务事件优先排空，保证 tool_start 先于其后的 token 到达前端。
-    调用方必须已 runs.acquire(session_id)，本生成器在 finally 里释放。
+    调用方必须已 runs.acquire(session_id)，本生成器在 finally 里经 close_run 释放。
     """
-    bus = EventBus()
-    events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    # 执行链路图谱聚合器：累积委派事件，轮次结束导出快照落库供历史回放
-    graph_agg = ExecutionGraphAggregator()
-
-    # 事件到达通知：_on_event 放入事件后置位，主循环据此立刻排空，无需等 token 流动。
-    # 这是「子 Agent 节点实时出现」的关键——fan_out/delegate 事件在子任务启动即发布，
-    # 而此刻 astream 的 token 流是静止的（主 Agent 在等工具返回），
-    # 若主循环只阻塞在 stream_q.get() 上，事件会堆积到全部子任务结束才一次性透传。
-    events_ready = asyncio.Event()
-
-    def _on_event(event: AgentEvent) -> None:
-        events.put_nowait(event.to_dict())
-        events_ready.set()
-
-    unsubscribe = bus.subscribe(_on_event)
-    # 事件日志：工具调用 / 子 Agent 拆分等关键事件统一落运行日志（供事后排查）
-    unsubscribe_event_log = bus.subscribe(make_event_logger(session_id=session_id, user_id=user_id))
-    # 读会话绑定的工作目录（供文件工具 local 模式携带；未绑定/读失败为空串）
-    workspace = await _load_session_workspace(runtime, session_id)
-    agent, permission_mw = runtime.build_run_agent(
-        session_id=session_id,
-        event_bus=bus,
-        approval=make_web_approval(),
-        workspace=workspace,
+    # 前奏（装配 + 事件订阅 + 工作目录 + before 快照）统一走共用件（票 04 下沉）
+    scope = await open_run(
+        runtime, thread_id=session_id, user_id=user_id, approval=make_web_approval()
     )
-    config = thread_config(session_id)
-    # Langfuse 可观测：把 CallbackHandler 挂到 config.callbacks，整条链自动捕获为嵌套 trace。
-    # 未启用时 make_callbacks 返回空列表，等价于无观测，不影响现有执行图谱/日志行为。
-    langfuse_callbacks = make_callbacks(session_id=session_id, user_id=user_id)
-    if langfuse_callbacks:
-        config = {**config, "callbacks": langfuse_callbacks}
 
     session_frame: dict[str, Any] = {"type": "session", "session_id": session_id}
     if title:
@@ -302,22 +197,12 @@ async def _stream_run(
     stream_q: asyncio.Queue[Any] = asyncio.Queue()
     interrupted: dict[str, Any] | None = None
 
-    # 本轮开始前的消息快照：用于轮次结束后 diff 出新增消息写入业务表
-    before_messages: list[Any] = []
-    try:
-        before_state = await agent.aget_state(cast(RunnableConfig, config))
-        before_messages = list(
-            (getattr(before_state, "values", None) or {}).get("messages") or []
-        )
-    except Exception:
-        logger.warning("pre_run_state_failed", exc_info=True)
-
     async def _pump() -> None:
         nonlocal interrupted
         try:
-            async for item in agent.astream(
+            async for item in scope.agent.astream(
                 graph_input,
-                cast(RunnableConfig, config),
+                scope.config,
                 stream_mode=["messages", "updates"],
             ):
                 await stream_q.put(item)
@@ -336,14 +221,13 @@ async def _stream_run(
     pending_approval: dict[str, Any] | None = None
     failure: dict[str, Any] | None = None
     stream_done = False
-    run_started = perf_counter()
 
     try:
         while True:
             # ① 先排空已到达的业务事件（保证 tool_start 先于其后的 token 到达前端）
             while True:
                 try:
-                    event = events.get_nowait()
+                    event = scope.events.get_nowait()
                 except asyncio.QueueEmpty:
                     break
                 if event.get("type") == "approval_required":
@@ -351,20 +235,20 @@ async def _stream_run(
                     if event.get("call_id") != suppress_call_id:
                         pending_approval = event
                     continue
-                graph_agg.handle_event(event)
+                scope.graph_agg.handle_event(event)
                 frame = _translate_event(event)
                 if frame is not None:
                     yield sse_event(frame)
             # 排空后清空就绪标记：若排空期间又有新事件到达，_on_event 会重新 set，
             # 使下一轮 event_wait 立即就绪，不丢失信号
-            events_ready.clear()
+            scope.events_ready.clear()
 
             if stream_done:
                 break
 
             # ② 并发等待 token 流与事件队列：任一就绪立即处理，事件不再被 token 阻塞
             stream_get = asyncio.create_task(stream_q.get())
-            event_wait = asyncio.create_task(events_ready.wait())
+            event_wait = asyncio.create_task(scope.events_ready.wait())
             done, pending = await asyncio.wait(
                 {stream_get, event_wait},
                 return_when=asyncio.FIRST_COMPLETED,
@@ -419,25 +303,13 @@ async def _stream_run(
                         "tokens_out": usage["out"],
                     }
                 )
-            execution_graph = graph_agg.finalize(
-                total_ms=int((perf_counter() - run_started) * 1000)
-            )
-            await schedule_post_run(
-                runtime,
-                agent,
-                config,
-                before_messages=before_messages,
-                usage=usage,
-                execution_graph=execution_graph,
-            )
+            # 执行图谱落库 + 记忆抽取调度（共用件收尾）
+            await finish_run(scope, usage=usage)
         yield sse_event({"type": "done", "session_id": session_id})
     finally:
         if not pump.done():
             pump.cancel()
-        unsubscribe()
-        unsubscribe_event_log()
-        await permission_mw.wait_pending_audits()
-        runtime.runs.release(session_id)
+        await close_run(scope)
 
 
 def _sse_response(frames: AsyncIterator[str]) -> StreamingResponse:

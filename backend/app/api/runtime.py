@@ -22,11 +22,11 @@ from langchain.agents.middleware import (
 )
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
-from langgraph.types import interrupt
 
 from app.agents.builder import build_agent
 from app.agents.subagents import apply_routing, load_routing_config, routing_note
 from app.api.local_hub import LocalTaskHub
+from app.api.run_support import make_web_approval
 from app.core.config import AgentFileConfig, Settings
 from app.core.events import EventBus
 from app.core.logging import get_logger
@@ -43,7 +43,7 @@ from app.middleware.telemetry import TelemetryMiddleware
 from app.middleware.tool_permission import ToolAuditWriter, ToolPermissionMiddleware
 from app.skills import load_skills
 from app.tools.base import ToolContext
-from app.tools.permissions import ApprovalCallback, PermissionTier, ToolCallRequest
+from app.tools.permissions import ApprovalCallback, PermissionTier
 from app.tools.registry import build_tools
 
 logger = get_logger(__name__)
@@ -52,27 +52,6 @@ logger = get_logger(__name__)
 EXTRACTION_FLUSH_TIMEOUT = 30.0
 # 待审批 run 的存活时间：超时后 approve 返回 404（图仍挂在 checkpoint 里，不丢数据）
 PENDING_RUN_TTL = 3600.0
-
-
-def make_web_approval() -> ApprovalCallback:
-    """Web 场景的审批回调：interrupt 挂起图，等待 Command(resume=布尔) 恢复。
-
-    interrupt 之前的代码在 resume 后会重新执行（LangGraph 语义），
-    因此 ToolStart/ApprovalRequired 事件可能重发一次，前端按 call_id 幂等处理。
-    """
-
-    async def _approve(request: ToolCallRequest) -> bool:
-        decision = interrupt(
-            {
-                "kind": "tool_approval",
-                "tool_name": request.tool_name,
-                "tier": request.tier,
-                "summary": request.summary(),
-            }
-        )
-        return bool(decision)
-
-    return _approve
 
 
 @dataclass(slots=True)
@@ -86,7 +65,7 @@ class PendingRun:
 
 
 class RunRegistry:
-    """进程内 run 注册表：活跃线程互斥 + 待审批 run 的 run_id 映射。
+    """进程内 run 注册表：活跃线程互斥 + 待审批 run 的 run_id 映射 + 已开场工具集合。
 
     只做单进程内存态：服务重启后待审批 run_id 失效（返回 404），
     但图的挂起状态在 MySQL checkpoint 里，数据不丢。
@@ -95,6 +74,10 @@ class RunRegistry:
     def __init__(self) -> None:
         self._pending: dict[str, PendingRun] = {}
         self._active_threads: set[str] = set()
+        # 每个 thread 已发过 TOOL_CALL_START 的 call_id：AG-UI 线续跑时 LangGraph 会
+        # 重放审批之前的代码，同一 call_id 的 tool_start 会再来一次，不能重复开场（票 15）。
+        # 重启后由 mapper 从 checkpoint 懒重建（resume 半边；pending 查询半边归 PR2）
+        self._announced: dict[str, set[str]] = {}
 
     def acquire(self, thread_id: str) -> bool:
         """占住一个线程的执行权；已有活跃 run 时返回 False（调用方回 409）。"""
@@ -106,6 +89,17 @@ class RunRegistry:
 
     def release(self, thread_id: str) -> None:
         self._active_threads.discard(thread_id)
+
+    def announced_for(self, thread_id: str) -> set[str]:
+        """get-or-create 该线程的已开场集合（mapper 直接持有引用去重）。"""
+        return self._announced.setdefault(thread_id, set())
+
+    def has_announced(self, thread_id: str) -> bool:
+        return thread_id in self._announced
+
+    def pop_announced(self, thread_id: str) -> None:
+        """run 成功收尾或出错后清空该线程集合（失败只清当前线程，不影响别的会话）。"""
+        self._announced.pop(thread_id, None)
 
     def register_pending(self, thread_id: str, user_id: str) -> str:
         """图被 interrupt 挂起后登记 run_id，供 approve 端点换取 thread_id。"""

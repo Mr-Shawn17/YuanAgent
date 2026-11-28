@@ -9,7 +9,7 @@ PIP_INDEX ?= https://pypi.tuna.tsinghua.edu.cn/simple
 # .venv312 继承 py312 的 site-packages，pytest 断言重写缓存会尝试写入受保护目录，故全局禁写字节码
 export PYTHONDONTWRITEBYTECODE := 1
 
-.PHONY: help install lint format check typecheck test test-online test-mysql eval chat sessions db-init dev web up down clean
+.PHONY: help install lint format check typecheck test test-online test-mysql test-agui eval chat sessions db-init dev web up down clean
 
 help:
 	@echo "install      - 安装全部依赖（dev/tools/memory）到 PY 指定的解释器"
@@ -19,6 +19,7 @@ help:
 	@echo "test         - 离线测试（FakeChatModel，排除 online 与 mysql）"
 	@echo "test-online  - 需要真实 API Key 的测试"
 	@echo "test-mysql   - 需要真实 MySQL 实例的测试"
+	@echo "test-agui    - AG-UI 录制流过官方 verifyEvents（零警告）"
 	@echo "check        - lint + typecheck + test"
 	@echo "db-init      - 幂等建库 + 建表（LangGraph checkpoint/store）"
 	@echo "chat         - 终端聊天"
@@ -47,6 +48,11 @@ test-online:
 
 test-mysql:
 	$(PY) -m pytest -q -m mysql
+
+# AG-UI 1.0 流级门禁（票 14）：对 build/agui-recordings/ 的录制流跑官方 verifyEvents，
+# 零警告退出 0。测试全绿 = make check + make test-agui（两道门禁分开跑）。
+test-agui:
+	node scripts/verify_agui.mjs build/agui-recordings
 
 eval:
 	$(PY) -m pytest tests/eval -q -m rag_service -s

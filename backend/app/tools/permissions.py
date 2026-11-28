@@ -31,11 +31,16 @@ def requires_confirmation(tier: str) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class ToolCallRequest:
-    """一次待审批的工具调用描述，由权限中间件构造后交给审批回调。"""
+    """一次待审批的工具调用描述，由权限中间件构造后交给审批回调。
+
+    call_id：本次工具调用的 id（模型给的 tool_call id）。审批中断载荷携带它，
+    AG-UI 线据此把 Interrupt 与 TOOL_CALL_* 事件对上（票 06）；旧链路不使用（空串）。
+    """
 
     tool_name: str
     tier: PermissionTier
     tool_args: dict[str, Any] = field(default_factory=dict)
+    call_id: str = ""
 
     def summary(self, max_length: int = 200) -> str:
         parts: list[str] = []

@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from app import __version__
 from app.agents.builder import mysql_checkpointer, mysql_store
 from app.api.auth import ApiKeyAuthMiddleware
+from app.api.routes_agui import router as agui_router
 from app.api.routes_chat import router as chat_router
 from app.api.routes_openai import router as openai_router
 from app.api.routes_runner import router as runner_router
@@ -140,6 +141,7 @@ def create_app() -> FastAPI:
         )
 
     application.include_router(chat_router)
+    application.include_router(agui_router)
     application.include_router(sessions_router)
     application.include_router(openai_router)
     application.include_router(runner_router)

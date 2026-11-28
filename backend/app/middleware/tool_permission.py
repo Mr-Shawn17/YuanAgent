@@ -282,7 +282,9 @@ class ToolPermissionMiddleware(AgentMiddleware):
                     )
                 )
                 return denied
-            decision = ToolCallRequest(tool_name=tool_name, tier=tier, tool_args=tool_args)
+            decision = ToolCallRequest(
+                tool_name=tool_name, tier=tier, tool_args=tool_args, call_id=call_id
+            )
             await self._emit(
                 ApprovalRequiredEvent(
                     call_id=call_id,
