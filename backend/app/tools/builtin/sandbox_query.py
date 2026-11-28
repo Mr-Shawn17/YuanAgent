@@ -15,7 +15,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from collections.abc import Callable
+from typing import Any, cast
 
 from langchain_core.tools import BaseTool, tool
 
@@ -38,6 +39,14 @@ from app.tools.base import ToolContext, ToolEntryConfig, tool_error_boundary
 logger = get_logger(__name__)
 
 MAX_RG_PATTERN_CHARS = 256  # 与校验器选项值上限一致
+
+# mypy 死结：@tool(...) 叠在 tool_error_boundary 的泛型装饰器工厂之上时，
+# 联合返回类型 F | Callable[[F], F] 让 tool 的重载解析退化成 expected "Never"。
+# cast 成具体装饰器类型绕开推断（运行时装饰顺序与行为不变，仅类型层面）。
+_content_artifact_boundary: Callable[[Callable[..., Any]], Callable[..., Any]] = cast(
+    "Callable[[Callable[..., Any]], Callable[..., Any]]",
+    tool_error_boundary(content_and_artifact=True),
+)
 
 
 def _sandbox_artifact(result: SandboxQueryResult, driver: str) -> dict[str, Any]:
@@ -67,7 +76,7 @@ def make_git_query_tool(context: ToolContext, entry: ToolEntryConfig) -> BaseToo
     session_id = context.session_id
 
     @tool("git_query", response_format="content_and_artifact")
-    @tool_error_boundary(content_and_artifact=True)
+    @_content_artifact_boundary
     async def git_query(
         repo_ref: str, subcommand: str, argv: list[str] | None = None
     ) -> tuple[str, dict[str, Any]]:
@@ -125,7 +134,7 @@ def make_rg_query_tool(context: ToolContext, entry: ToolEntryConfig) -> BaseTool
     session_id = context.session_id
 
     @tool("rg_query", response_format="content_and_artifact")
-    @tool_error_boundary(content_and_artifact=True)
+    @_content_artifact_boundary
     async def rg_query(
         repo_ref: str, pattern: str, path: str = "", argv: list[str] | None = None
     ) -> tuple[str, dict[str, Any]]:
