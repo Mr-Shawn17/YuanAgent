@@ -24,6 +24,7 @@ dependencies = [
     "docker>=7",  # git_query 沙箱容器驱动回滚路径（docker-py 直连，spec v1.1 §11 迁移期保留）
     "opensandbox==1.2.1",  # OpenSandbox 沙箱驱动 SDK（docs/opensandbox-migration.md；Alpha 期钉版本，升级前跑回归）
     "ag-ui-protocol==1.0.0",  # AG-UI 1.0 事件类型 + EventEncoder（docs/ag-ui-protocol.md，路线 B）
+    "jsonschema>=4.24",  # PR2：resume 载荷按中断 responseSchema 校验（此前经 mcp 间接带入）
     # 以下两项实为启动/运行时硬依赖（T06 坑 2）：MemoryExtractor.__init__ 启动即
     # import langmem；langgraph.store.mysql 运行时 import aiomysql——容器化构建
     # --no-dev 全量安装必须能解析到，故升入主依赖（memory extra 保留为兼容别名）

@@ -38,6 +38,7 @@ from app.core.events import (
     set_current_task_id,
 )
 from app.core.logging import get_logger
+from app.llm.reasoning_capture import reasoning_of
 from app.middleware.guardrail import GuardrailMiddleware
 from app.middleware.tool_permission import ToolAuditWriter, ToolPermissionMiddleware
 from app.tools.base import tool_error_boundary
@@ -250,6 +251,21 @@ def build_sub_agent(
     )
 
 
+def _reasoning_of_result(result: Any) -> str:
+    """从子 Agent 执行结果（最终 state dict）里取整段思考（票 09，确认项 E）。
+
+    取最后一条 AI 消息的 additional_kwargs["reasoning_content"]（截获层产物）；
+    失败/超时没有结果时为空。
+    """
+    messages = result.get("messages") if isinstance(result, dict) else None
+    if not isinstance(messages, list):
+        return ""
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            return reasoning_of(message)
+    return ""
+
+
 def make_delegate_tool(
     name: str,
     config: SubAgentConfig,
@@ -281,7 +297,9 @@ def make_delegate_tool(
         started = perf_counter()
         if event_bus is not None:
             await event_bus.publish(
-                DelegateStartEvent(delegate_id=delegate_id, agent=name, task=task)
+                DelegateStartEvent(
+                    delegate_id=delegate_id, agent=name, task=task, description=config.description
+                )
             )
         payload: dict[str, Any] = {
             "messages": [HumanMessage(content=task)],
@@ -297,6 +315,7 @@ def make_delegate_tool(
                         agent=name,
                         ok=True,
                         latency_ms=int((perf_counter() - started) * 1000),
+                        reasoning=_reasoning_of_result(result),
                     )
                 )
             return _final_text(result)
@@ -371,6 +390,7 @@ def _run_one_sub_task(
                 FanoutTaskEndEvent(
                     fanout_id=fanout_id, task_id=task_id, agent=agent_name, ok=True,
                     latency_ms=latency_ms,
+                    reasoning=_reasoning_of_result(result),
                 )
             )
             return _final_text(result)
@@ -463,7 +483,12 @@ def make_fanout_tool(
 
         fanout_id = f"fan_{int(perf_counter() * 1000)}"
         task_specs: list[dict[str, Any]] = [
-            {"task_id": f"{fanout_id}_t{i}", "agent": agent, "task": task}
+            {
+                "task_id": f"{fanout_id}_t{i}",
+                "agent": agent,
+                "task": task,
+                "description": sub_configs[agent].description,
+            }
             for i, (agent, task) in enumerate(normalized, start=1)
         ]
         batch_started = perf_counter()

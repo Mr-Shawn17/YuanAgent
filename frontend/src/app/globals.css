@@ -1,18 +1,50 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/* ============================================================
+   「阿元」Agent 控制台 · 深色工程驾驶舱设计变量
+   85% 无彩色炭岩骨架 + 琥珀单色锚点 + GitHub-Dark 系状态信号色
+   ============================================================ */
+@theme {
+  /* 底色阶：canvas(最深) → panel(面板) → raised(浮层/卡片) → hover(悬停) */
+  --color-canvas: #0c0e11;
+  --color-panel: #10141a;
+  --color-raised: #151a21;
+  --color-hover: #1b212b;
+
+  /* 发丝线边框两级 */
+  --color-edge: #232a34;
+  --color-edge-strong: #333c49;
+
+  /* 文字三级 */
+  --color-ink: #e6e9ef;
+  --color-ink-2: #9aa4b2;
+  --color-ink-3: #69737f;
+
+  /* 琥珀主色（单一锚点）：主按钮 / 主 Agent / 选中态 / 审批警示 */
+  --color-accent: #e3b341;
+  --color-accent-deep: #3a2f14;
+
+  /* 状态信号色（降饱和，GitHub Dark 系） */
+  --color-ok: #3fb950;
+  --color-run: #d29922;
+  --color-bad: #f85149;
+  --color-wait: #6e7681;
+  --color-info: #58a6ff;
+  --color-mem: #bc8cff;
+
+  /* 等宽字体栈：工具名 / 路径 / 耗时 / 会话 id */
+  --font-mono:
+    ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular",
+    Menlo, monospace;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+html {
+  color-scheme: dark;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--color-canvas);
+  color: var(--color-ink);
   font-family:
     ui-sans-serif,
     system-ui,
@@ -22,4 +54,105 @@ body {
     "PingFang SC",
     "Microsoft YaHei",
     sans-serif;
+}
+
+::selection {
+  background: rgb(227 179 65 / 0.28);
+}
+
+/* 深色细滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #2a323d;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3a4452;
+}
+
+/* ------------------------------------------------------------
+   动效（基本三处 + 图谱流光）；reduce-motion 全部退化为直切
+   ------------------------------------------------------------ */
+
+/* 消息进入：淡入 + 上移 4px */
+@keyframes msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.animate-msg-in {
+  animation: msg-in 0.25s ease-out both;
+}
+
+/* 审批弹窗：遮罩淡入 + 卡片自 0.96 缩放浮现 */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.animate-fade-in {
+  animation: fade-in 0.18s ease-out both;
+}
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.animate-modal-in {
+  animation: modal-in 0.2s ease-out both;
+}
+
+/* 执行图谱：running 连线流光（dashoffset 沿流向推进） */
+@keyframes dash-flow {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+.svg-flow {
+  stroke-dasharray: 6 4;
+  animation: dash-flow 0.9s linear infinite;
+}
+/* running 节点：行军蚁虚线边框 */
+.svg-ants {
+  stroke-dasharray: 5 4;
+  animation: dash-flow 1.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-msg-in,
+  .animate-fade-in,
+  .animate-modal-in,
+  .svg-flow,
+  .svg-ants {
+    animation: none;
+  }
+}
+
+/* 键盘快捷键提示：只在有物理指针/键盘的设备显示，触屏隐藏 */
+.keyboard-hint {
+  display: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .keyboard-hint {
+    display: block;
+  }
 }

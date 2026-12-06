@@ -18,6 +18,7 @@ from app.core.logging import get_logger
 from app.db.engine import Database
 from app.db.models import ROLE_ASSISTANT, ROLE_USER
 from app.db.session_repo import SessionRepo
+from app.llm.reasoning_capture import reasoning_of
 
 logger = get_logger(__name__)
 
@@ -52,27 +53,33 @@ def diff_new_rows(
     tokens_in: int = 0,
     tokens_out: int = 0,
     execution_graph: dict[str, Any] | None = None,
-) -> list[tuple[str, str, list[Any] | None, dict[str, Any] | None, int | None, int | None]]:
+) -> list[
+    tuple[str, str, list[Any] | None, dict[str, Any] | None, int | None, int | None, str | None]
+]:
     """对比前后消息列表，产出本轮新增行。
 
-    每行 (role, text, citations, execution_graph, tokens_in, tokens_out)；
+    每行 (role, text, citations, execution_graph, tokens_in, tokens_out, reasoning)；
     只取 HumanMessage / AIMessage 文本，跳过 tool/system/空内容；
-    tokens 用量与执行链路图谱记在最后一条 assistant 消息上。
+    tokens 用量、执行链路图谱与思考拼接（票 09：几段思考按序拼接）记在最后一条
+    assistant 消息上。
     """
     before_len = len(before_messages)
     new_messages = after_messages[before_len:]
     rows: list[
-        tuple[str, str, list[Any] | None, dict[str, Any] | None, int | None, int | None]
+        tuple[str, str, list[Any] | None, dict[str, Any] | None, int | None, int | None, str | None]
     ] = []
     for message in new_messages:
         if isinstance(message, HumanMessage):
             text = _text_of(message.content)
             if text:
-                rows.append((ROLE_USER, text, None, None, None, None))
+                rows.append((ROLE_USER, text, None, None, None, None, None))
         elif isinstance(message, AIMessage):
             text = _text_of(message.content)
             if text:
-                rows.append((ROLE_ASSISTANT, text, _citations_of(message), None, None, None))
+                reasoning = reasoning_of(message) or None
+                rows.append(
+                    (ROLE_ASSISTANT, text, _citations_of(message), None, None, None, reasoning)
+                )
     if not rows:
         return []
 
@@ -82,11 +89,28 @@ def diff_new_rows(
     if has_payload:
         for i in range(len(rows) - 1, -1, -1):
             if rows[i][0] == ROLE_ASSISTANT:
-                role, text, citations, _graph, _tin, _tout = rows[i]
+                role, text, citations, _graph, _tin, _tout, _reasoning = rows[i]
                 tin = tokens_in if tokens_in else None
                 tout = tokens_out if tokens_out else None
-                rows[i] = (role, text, citations, execution_graph, tin, tout)
+                rows[i] = (role, text, citations, execution_graph, tin, tout, _reasoning)
                 break
+
+    # 思考拼接（票 09 决策 2 + 确认项 D）：本轮几段思考按序拼接，完整文本只记在
+    # 最后一条 assistant 行，中间行清空；无思考的轮该列为 None
+    reasoning_parts = [row[6] for row in rows if row[0] == ROLE_ASSISTANT and row[6]]
+    if reasoning_parts:
+        joined = "".join(reasoning_parts)
+        seen_last = False
+        for i in range(len(rows) - 1, -1, -1):
+            if rows[i][0] != ROLE_ASSISTANT:
+                continue
+            if not seen_last:
+                role, text, citations, graph, tin, tout, _reasoning = rows[i]
+                rows[i] = (role, text, citations, graph, tin, tout, joined)
+                seen_last = True
+            else:
+                role, text, citations, graph, tin, tout, _reasoning = rows[i]
+                rows[i] = (role, text, citations, graph, tin, tout, None)
     return rows
 
 
@@ -121,7 +145,7 @@ async def persist_new_messages(
     try:
         async with database.session() as session:
             repo = SessionRepo(session)
-            for role, text, citations, graph, tin, tout in rows:
+            for role, text, citations, graph, tin, tout, reasoning in rows:
                 await repo.add_message(
                     session_id,
                     role=role,
@@ -130,6 +154,7 @@ async def persist_new_messages(
                     execution_graph=graph,
                     tokens_in=tin,
                     tokens_out=tout,
+                    reasoning=reasoning,
                     user_id=user_id,
                 )
                 written += 1

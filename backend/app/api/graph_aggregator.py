@@ -53,6 +53,7 @@ class ExecutionGraphAggregator:
                     "status": "running",
                     "ms": None,
                     "error": None,
+                    "reasoning": None,
                     "taskId": task_id,
                     "tools": [],
                 }
@@ -63,6 +64,7 @@ class ExecutionGraphAggregator:
                 ok=bool(event.get("ok")),
                 ms=event.get("latency_ms", 0),
                 error=event.get("error") or None,
+                reasoning=str(event.get("reasoning") or "") or None,
             )
         elif etype == "delegate_start":
             self._subagents.append(
@@ -73,6 +75,7 @@ class ExecutionGraphAggregator:
                     "status": "running",
                     "ms": None,
                     "error": None,
+                    "reasoning": None,
                     "taskId": None,
                     "tools": [],
                 }
@@ -83,6 +86,7 @@ class ExecutionGraphAggregator:
                 ok=bool(event.get("ok")),
                 ms=event.get("latency_ms", 0),
                 error=event.get("error") or None,
+                reasoning=str(event.get("reasoning") or "") or None,
             )
         elif etype == "tool_start":
             task_id = str(event.get("task_id", ""))
@@ -103,13 +107,23 @@ class ExecutionGraphAggregator:
                 return node
         return None
 
-    def _settle_node(self, *, node_id: str, ok: bool, ms: int, error: str | None) -> None:
+    def _settle_node(
+        self,
+        *,
+        node_id: str,
+        ok: bool,
+        ms: int,
+        error: str | None,
+        reasoning: str | None = None,
+    ) -> None:
         node = self._find(node_id)
         if node is None:
             return
         node["status"] = "ok" if ok else "failed"
         node["ms"] = int(ms)
         node["error"] = error
+        # 子 Agent 的整段思考（票 09，PR3 确认项 E）：超时/失败时为空
+        node["reasoning"] = reasoning
 
     def _add_tool(self, task_id: str, event: dict[str, Any]) -> None:
         node = self._find(task_id)

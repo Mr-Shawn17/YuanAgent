@@ -96,6 +96,7 @@ class SessionRepo:
         execution_graph: dict[str, Any] | None = None,
         tokens_in: int | None = None,
         tokens_out: int | None = None,
+        reasoning: str | None = None,
         user_id: str = "",
     ) -> Message:
         """写入一条消息，并同步维护会话的计数、活跃时间与标题。"""
@@ -109,6 +110,7 @@ class SessionRepo:
             execution_graph=execution_graph,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
+            reasoning=reasoning,
         )
         self._db.add(message)
 
@@ -143,6 +145,7 @@ class SessionRepo:
         approved_by_user: bool = False,
         latency_ms: int = 0,
         error_message: str | None = None,
+        edited_args_redacted: dict[str, Any] | None = None,
     ) -> ToolAudit:
         record = ToolAudit(
             session_id=session_id,
@@ -153,6 +156,7 @@ class SessionRepo:
             approved_by_user=approved_by_user,
             latency_ms=latency_ms,
             error_message=error_message,
+            edited_args_redacted=dict(edited_args_redacted) if edited_args_redacted else None,
         )
         self._db.add(record)
         await self._db.flush()

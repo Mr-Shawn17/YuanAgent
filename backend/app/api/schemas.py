@@ -2,24 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, Field
-
-
-class ChatRequest(BaseModel):
-    """POST /v1/chat 请求体：message 为本轮用户输入，session_id 留空则新建会话。"""
-
-    message: str = ""
-    session_id: str = ""
-    user_id: str = ""
-
-
-class ApproveRequest(BaseModel):
-    """POST /v1/chat/{run_id}/approve 请求体（v1 计划 §6.3 审批恢复协议）。"""
-
-    call_id: str = ""
-    decision: Literal["allow", "deny"]
 
 
 class SessionInfo(BaseModel):
@@ -64,8 +49,6 @@ class OpenAIChatRequest(BaseModel):
 
 
 __all__ = [
-    "ApproveRequest",
-    "ChatRequest",
     "OpenAIChatRequest",
     "OpenAIMessage",
     "SessionInfo",

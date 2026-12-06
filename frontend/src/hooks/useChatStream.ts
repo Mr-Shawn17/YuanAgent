@@ -1,64 +1,122 @@
 "use client";
 
-// 聊天流状态机：维护会话/消息/工具轨迹/待审批，驱动 SSE 收发
+// AG-UI 主 hook（PR4 Step 3）：@ag-ui/client 的 HttpAgent 事件流直喂自研归约器
+// （票 13 Route A：不用 client 内置消息归并）。替代旧 /v1/chat 帧状态机。
+//
+// 契约要点（spec §3.3/§6 + 确认项 C/D）：
+// - 发送只带本轮新消息（checkpoint 是权威，服务端按票 10 对账）；
+// - 续跑：全部待决中断的决定**一次提交**（规范要求一次 resume 覆盖全部，遗漏不等于放弃）；
+// - 停止走服务端取消端点 POST /v1/agui/{runId}/cancel（前端断开 = 「连接中断」，不是「已停止」）；
+// - 加载：有待决中断的会话走 GET /v1/sessions/{id}/pending 重建（中断轮不落业务表），
+//   普通会话走历史回放 REST。
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { fetchSessionMessages, listSessions, streamSse } from "@/lib/api";
-import type {
-  ChatMessage,
-  GraphToolNode,
-  PendingApproval,
-  SessionInfo,
-  SseFrame,
-} from "@/lib/types";
+import type { HttpAgent } from "@ag-ui/client";
+import type { BaseEvent, Event as AguiEvent, RunAgentInput } from "@ag-ui/core";
 
-let seq = 0;
-function nextId(): string {
-  seq += 1;
-  return `m${Date.now().toString(36)}_${seq}`;
-}
+import { fetchSessionMessages, listSessions } from "@/lib/api";
+import {
+  initialState,
+  reduce,
+  restoreFromPending,
+  type AguiAction,
+  type AguiState,
+  type RunStatus,
+} from "@/lib/agui/reducer";
+import type { ChatMessage, PendingInterrupt, SessionInfo } from "@/lib/types";
 
 function newSessionId(): string {
-  // 客户端预生成会话 id，使新会话在发送前即可绑定工作目录
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return crypto.randomUUID();
 }
 
-function emptyAssistant(id: string): ChatMessage {
-  return {
-    id,
-    role: "assistant",
-    content: "",
-    tools: [],
-    citations: [],
-    memoryCount: 0,
-    streaming: true,
-    // 发送即创建执行图谱：主 Agent 节点立刻展示，后续委派实时增补子 Agent 节点
-    graph: {
-      status: "running",
-      subAgents: [],
-      okCount: 0,
-      failCount: 0,
-      mainStartedAt: Date.now(),
-    },
-  };
+/** 挂起中的会话描述（GET /v1/sessions/{id}/pending 响应） */
+interface PendingResponse {
+  interrupts: Record<string, unknown>[];
+  messages: Record<string, unknown>[];
+}
+
+/** 一个待决中断的用户决定（面板逐卡累积后一次提交） */
+export interface InterruptDecision {
+  interruptId: string;
+  /** resolved（允许/追问作答）或 cancelled（放弃作答） */
+  status: "resolved" | "cancelled";
+  /** 审批：{approved, editedArgs?}；追问：{choice, freeText?}；放弃时省略 */
+  payload?: Record<string, unknown>;
 }
 
 export function useChatStream() {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [sessionId, setSessionId] = useState("");
   const [workspace, setWorkspace] = useState("");
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [state, setState] = useState<AguiState>(initialState);
   const [busy, setBusy] = useState(false);
+  // 当前会话回放为空（区分「新会话的欢迎页」与「切到无消息历史会话的空态」）
+  const [replayEmpty, setReplayEmpty] = useState(false);
   const [fatalError, setFatalError] = useState("");
-  // 当前正在接收流式更新的 assistant 消息 id（approve 续流也复用同一条）
-  const activeIdRef = useRef("");
-  // fanout_start 携带的完整子任务描述映射（task_id → task 文案），
-  // fanout_task_start 事件不含 task 字段，靠此补全子 Agent 节点的任务说明
-  const fanoutTasksRef = useRef<Record<string, string>>({});
+
+  // HttpAgent 单例：url 走 next 代理（/v1 → 后端），鉴权头经 apiHeaders 同源注入。
+  // 动态 import（包体拍板 D-01 后的优化）：@ag-ui/client（连带 rxjs + zod）拆出首屏
+  // 主包进异步 chunk，首次发送/续跑时才加载——本地与内网加载无感。
+  const agentRef = useRef<HttpAgent | undefined>(undefined);
+  const getAgent = useCallback(async (): Promise<HttpAgent> => {
+    if (!agentRef.current) {
+      const { HttpAgent: HttpAgentCtor } = await import("@ag-ui/client");
+      agentRef.current = new HttpAgentCtor({ url: "/v1/agui" });
+    }
+    return agentRef.current;
+  }, []);
+
+  const dispatch = useCallback((action: AguiAction) => {
+    setState((prev) => reduce(prev, action));
+  }, []);
+
+  /**
+   * 一次 BaseEvent 流消费：RAW 解包后逐事件喂归约器（票 13 Route A）。
+   * Observable error = 传输/HTTP 层错误（S3.9）；流内 RUN_ERROR 由归约器呈现，
+   * 其中 pending_interrupts（S3.8）经返回值告知调用方重拉 pending。
+   * 收尾兜底（P-07，S3.5）：流结束但没等到终止事件（RUN_FINISHED/RUN_ERROR）→
+   * 归约器 truncated（「连接中断」横幅）；事件静默超时则 abort 解除挂起的 await，
+   * 保证 busy 一定会释放（S3.9「不留下卡住的 busy」）。
+   */
+  const consumeRun = useCallback(
+    async (input: RunAgentInput): Promise<{ pendingInterruptsError: boolean }> => {
+      const agent = await getAgent();
+      dispatch({ t: "beginRun", resume: Boolean(input.resume?.length), now: Date.now() });
+      let pendingInterruptsError = false;
+      let sawTerminator = false;
+      let aborted = false;
+      let lastEventAt = Date.now();
+      const watchdog = setInterval(() => {
+        // 45s：真实模型思考期首 token 延迟（glm 强制思考 + 网络）可超 30s，
+        // 阈值须显著大于最慢的正常静默，只兜住传输层真僵死（P-07 复测教训：10s 误杀）
+        if (Date.now() - lastEventAt > 45_000 && !sawTerminator) {
+          aborted = true;
+          agent.abortRun();
+        }
+      }, 2_000);
+      try {
+        await agent.run(input).forEach((base: BaseEvent) => {
+          lastEventAt = Date.now();
+          // HttpAgent 的事件可能是 RAW 包装（base.event）或已解包的协议事件
+          const raw = base as { type?: string; event?: AguiEvent };
+          const ev: AguiEvent = (raw.type === "RAW" && raw.event ? raw.event : base) as AguiEvent;
+          if (ev.type === "RUN_FINISHED" || ev.type === "RUN_ERROR") sawTerminator = true;
+          if (ev.type === "RUN_ERROR" && (ev as { code?: string }).code === "pending_interrupts") {
+            pendingInterruptsError = true;
+          }
+          dispatch({ t: "agui", ev, now: Date.now() });
+        });
+      } catch (error) {
+        if (!aborted) throw error;
+      } finally {
+        clearInterval(watchdog);
+      }
+      // 流已结束但没等到终止事件：truncated（S2.10 三分；S3.5 断连横幅）
+      if (!sawTerminator) dispatch({ t: "truncated", now: Date.now() });
+      return { pendingInterruptsError };
+    },
+    [getAgent, dispatch],
+  );
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -70,375 +128,200 @@ export function useChatStream() {
 
   useEffect(() => {
     void refreshSessions();
-    // 初始化即生成一个会话 id，保证「发送前绑定工作目录」始终有合法目标，
-    // 否则 sessionId 为空时绑定向 /v1/sessions//workspace 会 404
+    // 初始化即生成一个会话 id，保证「发送前绑定工作目录」始终有合法目标
     setSessionId((cur) => cur || newSessionId());
   }, [refreshSessions]);
 
-  /** 单帧 → 状态更新（纯函数式，避免在 updater 里做副作用） */
-  const applyFrame = useCallback((frame: SseFrame) => {
-    if (frame.type === "session") {
-      setSessionId(frame.session_id);
-      return;
-    }
-    if (frame.type === "approval_required") {
-      setPendingApproval({
-        runId: frame.run_id,
-        callId: frame.call_id,
-        tool: frame.tool,
-        tier: frame.tier,
-        reason: frame.reason,
-      });
-    }
-    const id = activeIdRef.current;
-    setMessages((prev) =>
-      prev.map((m) => {
-        if (m.id !== id) return m;
-        switch (frame.type) {
-          case "token":
-            return { ...m, content: m.content + frame.delta };
-          case "fanout_start":
-            // 并行批次开始：先不画子 Agent 节点，等逐个 FanoutTaskStart 事件到达再实时新增，
-            // 这样「执行链路/耗时不同的子 Agent」会一个接一个冒出来，而不是一次性全出。
-            // 这里仅记录 task_id → task 文案映射，供 fanout_task_start 补全节点说明。
-            fanoutTasksRef.current = Object.fromEntries(
-              frame.tasks.map((t) => [t.task_id, t.task]),
-            );
-            return {
-              ...m,
-              graph: {
-                status: "running" as const,
-                okCount: 0,
-                failCount: 0,
-                mainStartedAt: m.graph?.mainStartedAt,
-                subAgents: m.graph?.subAgents ?? [],
-              },
-            };
-          case "fanout_task_start":
-            // 单个子任务真正开始执行：此刻才新增该子 Agent 节点（逐个实时涌现）
-            return {
-              ...m,
-              graph: {
-                ...(m.graph ?? {
-                  status: "running" as const,
-                  okCount: 0,
-                  failCount: 0,
-                }),
-                subAgents: [
-                  ...(m.graph?.subAgents ?? []),
-                  {
-                    id: frame.task_id,
-                    taskId: frame.task_id,
-                    agent: frame.agent,
-                    task: fanoutTasksRef.current[frame.task_id] ?? "",
-                    status: "running" as const,
-                    startedAt: Date.now(),
-                    tools: [],
-                  },
-                ],
-              },
-            };
-          case "fanout_task_end":
-            return m.graph
-              ? {
-                  ...m,
-                  graph: {
-                    ...m.graph,
-                    subAgents: m.graph.subAgents.map((n) =>
-                      n.taskId === frame.task_id
-                        ? {
-                            ...n,
-                            status: frame.ok ? ("ok" as const) : ("failed" as const),
-                            ms: frame.ms,
-                            error: frame.error || undefined,
-                          }
-                        : n,
-                    ),
-                  },
-                }
-              : m;
-          case "fanout_end":
-            return m.graph
-              ? {
-                  ...m,
-                  graph: {
-                    ...m.graph,
-                    status: "done" as const,
-                    okCount: frame.ok_count,
-                    failCount: frame.fail_count,
-                    totalMs: frame.ms,
-                  },
-                }
-              : m;
-          case "delegate_start":
-            return {
-              ...m,
-              graph: {
-                status: "running" as const,
-                okCount: m.graph?.okCount ?? 0,
-                failCount: m.graph?.failCount ?? 0,
-                totalMs: m.graph?.totalMs,
-                mainStartedAt: m.graph?.mainStartedAt,
-                subAgents: [
-                  ...(m.graph?.subAgents ?? []),
-                  {
-                    id: frame.delegate_id,
-                    agent: frame.agent,
-                    task: frame.task,
-                    status: "running" as const,
-                    startedAt: Date.now(),
-                    tools: [],
-                  },
-                ],
-              },
-            };
-          case "delegate_end":
-            return m.graph
-              ? {
-                  ...m,
-                  graph: {
-                    ...m.graph,
-                    okCount: m.graph.okCount + (frame.ok ? 1 : 0),
-                    failCount: m.graph.failCount + (frame.ok ? 0 : 1),
-                    subAgents: m.graph.subAgents.map((n) =>
-                      n.id === frame.delegate_id
-                        ? {
-                            ...n,
-                            status: frame.ok ? ("ok" as const) : ("failed" as const),
-                            ms: frame.ms,
-                            error: frame.error || undefined,
-                          }
-                        : n,
-                    ),
-                  },
-                }
-              : m;
-          case "tool_start": {
-            // 委派调度工具（fan_out / delegate_to_*）已在执行图谱中完整表达，不进主工具轨迹
-            const isOrchestrator = frame.tool === "fan_out" || frame.tool.startsWith("delegate_to_");
-            // 有 task_id 的工具调用归属到 fan_out 子任务泳道，其余进主轨迹列表
-            if (frame.task_id && m.graph) {
-              const item: GraphToolNode = {
-                callId: frame.call_id,
-                tool: frame.tool,
-                status: "running" as const,
-                startedAt: Date.now(),
-              };
-              return {
-                ...m,
-                graph: {
-                  ...m.graph,
-                  subAgents: m.graph.subAgents.map((n) =>
-                    n.taskId === frame.task_id ? { ...n, tools: [...n.tools, item] } : n,
-                  ),
-                },
-              };
-            }
-            if (isOrchestrator) return m;
-            return {
-              ...m,
-              tools: [
-                ...m.tools,
-                {
-                  callId: frame.call_id,
-                  tool: frame.tool,
-                  tier: frame.tier,
-                  origin: frame.origin,
-                  args: frame.args,
-                  status: "running" as const,
-                },
-              ],
-            };
-          }
-          case "tool_end": {
-            // fan_out 子任务内的工具结束：更新对应泳道内的条目
-            if (frame.task_id && m.graph) {
-              return {
-                ...m,
-                graph: {
-                  ...m.graph,
-                  subAgents: m.graph.subAgents.map((n) =>
-                    n.taskId === frame.task_id
-                      ? {
-                          ...n,
-                          tools: n.tools.map((it) =>
-                            it.callId === frame.call_id
-                              ? {
-                                  ...it,
-                                  status: frame.ok ? ("ok" as const) : ("failed" as const),
-                                  preview: frame.preview,
-                                  ms: frame.ms,
-                                }
-                              : it,
-                          ),
-                        }
-                      : n,
-                  ),
-                },
-              };
-            }
-            return {
-              ...m,
-              tools: m.tools.map((t) =>
-                t.callId === frame.call_id
-                  ? { ...t, status: frame.ok ? ("ok" as const) : ("failed" as const), preview: frame.preview, ms: frame.ms }
-                  : t,
-              ),
-            };
-          }
-          case "approval_required":
-            return {
-              ...m,
-              tools: m.tools.map((t) =>
-                t.callId === frame.call_id ? { ...t, status: "awaiting_approval" as const } : t,
-              ),
-            };          case "citation":
-            return { ...m, citations: frame.items };
-          case "memory_recalled":
-            return { ...m, memoryCount: frame.count };
-          case "usage":
-            return { ...m, usage: { tokensIn: frame.tokens_in, tokensOut: frame.tokens_out } };
-          case "error":
-            return { ...m, error: frame.message, streaming: false };
-          case "done":
-            return {
-              ...m,
-              streaming: false,
-              // 收尾：主 Agent 计时定格，图谱整体结束
-              graph: m.graph ? { ...m.graph, status: "done" as const } : m.graph,
-            };
-          default:
-            return m;
+  /** 挂起中发新输入被拒（S3.8）：重新拉 pending、重弹面板 */
+  const reloadPending = useCallback(
+    async (id: string) => {
+      try {
+        const res = await fetch(`/v1/sessions/${encodeURIComponent(id)}/pending`);
+        if (!res.ok) return;
+        const data = (await res.json()) as PendingResponse;
+        if (data.interrupts?.length) {
+          dispatch({ t: "restore", state: restoreFromPending(data) });
         }
-      }),
-    );
-  }, []);
+      } catch {
+        // pending 拉取失败不打断
+      }
+    },
+    [dispatch],
+  );
 
-  /** 流收尾：确保 streaming 标记复位并刷新会话列表 */
-  const finishStream = useCallback(async (errorMessage?: string) => {
-    const id = activeIdRef.current;
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.id === id && (m.streaming || errorMessage)
-          ? { ...m, streaming: false, error: errorMessage ?? m.error }
-          : m,
-      ),
-    );
-    setBusy(false);
-    await refreshSessions();
-  }, [refreshSessions]);
-
+  /** 发送（确认项 C）：只发本轮新消息；checkpoint 是权威 */
   const send = useCallback(
     async (text: string) => {
       const content = text.trim();
       if (!content || busy) return;
       setFatalError("");
-      const userMsg: ChatMessage = {
-        id: nextId(),
+      setBusy(true);
+      const userMessage: ChatMessage = {
+        id: crypto.randomUUID(),
         role: "user",
         content,
         tools: [],
         citations: [],
         memoryCount: 0,
       };
-      const botMsg = emptyAssistant(nextId());
-      activeIdRef.current = botMsg.id;
-      setMessages((prev) => [...prev, userMsg, botMsg]);
-      setBusy(true);
+      dispatch({ t: "user", id: userMessage.id, content });
       try {
-        await streamSse("/v1/chat", { message: content, session_id: sessionId }, applyFrame);
-        await finishStream();
-      } catch (e) {
-        await finishStream(e instanceof Error ? e.message : String(e));
+        const { pendingInterruptsError } = await consumeRun({
+          threadId: sessionId,
+          runId: crypto.randomUUID(),
+          messages: [{ id: userMessage.id, role: "user", content }],
+          tools: [],
+          context: [],
+        } as unknown as RunAgentInput);
+        if (pendingInterruptsError) {
+          // S3.8：挂起中发新输入 → 提示（面板重弹）+ 重新拉 pending
+          setFatalError("该会话有未处理的审批，请先在面板中完成决定");
+          await reloadPending(sessionId);
+        }
+      } catch (error) {
+        // 传输层中止类错误（主动停止/代理断开）呈现为中性文案（O-01：不直出英文原始错误）
+        const raw = error instanceof Error ? error.message : String(error);
+        const message = /abort|BodyStreamBuffer/i.test(raw) ? "连接已中断" : raw;
+        dispatch({ t: "httpError", status: 0, message });
+        setFatalError(message);
+      } finally {
+        setBusy(false);
+        void refreshSessions();
       }
     },
-    [busy, sessionId, applyFrame, finishStream],
+    [busy, sessionId, consumeRun, dispatch, refreshSessions, reloadPending],
   );
 
-  /** 审批决定：恢复被 interrupt 挂起的图，续流写回同一条 assistant 消息 */
-  const approve = useCallback(
-    async (decision: "allow" | "deny") => {
-      if (!pendingApproval || busy) return;
-      const { runId, callId } = pendingApproval;
-      setPendingApproval(null);
+  /** 续跑（S3.3）：全部待决中断的决定一次提交（规范：一次 resume 覆盖全部） */
+  const submitDecisions = useCallback(
+    async (decisions: InterruptDecision[]) => {
+      if (busy || decisions.length === 0) return;
       setBusy(true);
-      const id = activeIdRef.current;
-      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, streaming: true } : m)));
       try {
-        await streamSse(
-          `/v1/chat/${encodeURIComponent(runId)}/approve`,
-          { call_id: callId, decision },
-          applyFrame,
-        );
-        await finishStream();
-      } catch (e) {
-        await finishStream(e instanceof Error ? e.message : String(e));
+        await consumeRun({
+          threadId: sessionId,
+          runId: crypto.randomUUID(),
+          messages: [],
+          resume: decisions.map((d) => ({
+            interruptId: d.interruptId,
+            status: d.status,
+            ...(d.payload !== undefined ? { payload: d.payload } : {}),
+          })),
+          tools: [],
+          context: [],
+        } as unknown as RunAgentInput);
+        dispatch({ t: "decide" });
+      } catch (error) {
+        const raw = error instanceof Error ? error.message : String(error);
+        const message = /abort|BodyStreamBuffer/i.test(raw) ? "连接已中断" : raw;
+        dispatch({ t: "httpError", status: 0, message });
+        setFatalError(message);
+      } finally {
+        setBusy(false);
       }
     },
-    [pendingApproval, busy, applyFrame, finishStream],
+    [busy, sessionId, consumeRun, dispatch],
   );
 
-  /** 切换会话：回放历史（工具轨迹不回放，与后端约定一致） */
+  /** 停止（S3.4）：服务端取消端点；流以 cancelled 收尾 → 「已停止」。不用 abortRun（那是断流） */
+  const stop = useCallback(async () => {
+    const runId = state.runId;
+    if (!runId || !busy) return;
+    try {
+      await fetch(`/v1/agui/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+    } catch {
+      // 取消端点失败不打断：下一次流结束自然收口
+    }
+  }, [state.runId, busy]);
+
+  /** 切换会话（S3.6/S3.7）：先查 pending（挂起会话重建+重弹面板），否则走历史回放 */
   const selectSession = useCallback(
     async (id: string) => {
       if (busy) return;
       setSessionId(id);
-      setPendingApproval(null);
       setFatalError("");
-      // 回填该会话绑定的工作目录（从会话列表里取，若无则空）
       setWorkspace(sessions.find((s) => s.thread_id === id)?.workspace ?? "");
       try {
+        const res = await fetch(`/v1/sessions/${encodeURIComponent(id)}/pending`);
+        const data = res.ok ? ((await res.json()) as PendingResponse) : { interrupts: [], messages: [] };
+        if (data.interrupts?.length) {
+          // 有待决中断：pending 重建（改参表单初值在 messages 的原始 toolCalls 里，确认项 D）
+          dispatch({ t: "restore", state: restoreFromPending(data) });
+          setReplayEmpty(false);
+          await refreshSessions();
+          return;
+        }
+        // 普通会话：历史回放 REST（S3.7，不弹面板）
         const history = await fetchSessionMessages(id);
-        setMessages(
-          history.map((m) => ({
-            id: nextId(),
+        setReplayEmpty(history.length === 0);
+        dispatch({ t: "reset" });
+        setState({
+          ...initialState,
+          messages: history.map((m) => ({
+            id: crypto.randomUUID(),
             role: m.role === "user" ? ("user" as const) : ("assistant" as const),
             content: m.content,
             tools: [],
             citations: [],
             memoryCount: 0,
-            // 回填执行链路图谱（完成态快照，供历史渲染）
+            // 回填思考折叠与执行图谱（完成态快照）
+            reasoning: m.reasoning ?? undefined,
             graph: m.graph ?? undefined,
           })),
-        );
-      } catch (e) {
-        setMessages([]);
-        setFatalError(e instanceof Error ? e.message : String(e));
+        });
+      } catch (error) {
+        dispatch({ t: "reset" });
+        setFatalError(error instanceof Error ? error.message : String(error));
       }
     },
-    [busy, sessions],
+    [busy, sessions, dispatch, refreshSessions],
   );
 
   const newSession = useCallback(() => {
     if (busy) return;
     setSessionId(newSessionId());
     setWorkspace("");
-    setMessages([]);
-    setPendingApproval(null);
+    setState(initialState);
     setFatalError("");
+    setReplayEmpty(false);
   }, [busy]);
 
   /** 绑定/切换工作目录后更新本地状态（持久化已在 api 层完成） */
-  const bindWorkspace = useCallback((path: string) => {
-    setWorkspace(path);
-    // 同步更新会话列表里该会话的 workspace，保证下次切换回填正确
-    setSessions((prev) =>
-      prev.map((s) => (s.thread_id === sessionId ? { ...s, workspace: path } : s)),
-    );
-  }, [sessionId]);
+  const bindWorkspace = useCallback(
+    (path: string) => {
+      setWorkspace(path);
+      setSessions((prev) =>
+        prev.map((s) => (s.thread_id === sessionId ? { ...s, workspace: path } : s)),
+      );
+    },
+    [sessionId],
+  );
 
   return {
     sessions,
     sessionId,
     workspace,
-    messages,
-    pendingApproval,
+    messages: state.messages,
+    /** 待决中断（并列多卡；空数组 = 无面板） */
+    pendingInterrupts: state.pendingInterrupts,
+    /** TOOL_CALL_ARGS 增量缓冲（callId → 原始 JSON 串）：编排类工具不进主轨迹，
+     *  改参初值从这里兜底解析（P-09） */
+    argsRaw: state.argsBuf,
+    runId: state.runId,
+    /** running = busy；awaiting_input 期间输入可用（提交决定走 submitDecisions） */
     busy,
     fatalError,
+    replayEmpty,
+    runStatus: state.runStatus as RunStatus,
     send,
-    approve,
+    submitDecisions,
+    stop,
+    reloadPending,
     selectSession,
     newSession,
     bindWorkspace,
   };
 }
+
+// PendingInterrupt 类型仅作面板 props 的对外出口（归约器已产出）
+export type { PendingInterrupt };

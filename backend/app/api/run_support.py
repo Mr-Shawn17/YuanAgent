@@ -1,7 +1,8 @@
 """新旧聊天端点（/v1/chat 与 /v1/agui）共用的一次执行装配、收尾与工具函数。
 
 票 04 的共用件下沉：error_payload / text_of / schedule_post_run / load_session_workspace /
-make_web_approval 从 routes_chat 与 runtime 移入；RunScope + open_run/close_run/finish_run
+make_web_approval 与 RunScope + open_run/close_run/finish_run
+（原 routes_chat 件下沉至此；routes_chat 已在 PR4 随旧端点删除）
 与 T01 原型 routes/common.py 同构（装配与收尾单一来源，PR2 接取消信号时只改这里）。
 
 注意：本模块不能在模块级导入 app.api.runtime 之外的 api 路由模块——runtime.py 反向
@@ -13,10 +14,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, cast
 
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
@@ -27,9 +29,10 @@ from app.core.events import AgentEvent, EventBus, make_event_logger
 from app.core.logging import get_logger
 from app.db.message_sync import persist_new_messages
 from app.db.session_repo import SessionRepo
+from app.intent.gate import GATE_HISTORY_LIMIT
 from app.middleware.tool_permission import ToolPermissionMiddleware
 from app.observability import make_callbacks
-from app.tools.permissions import ApprovalCallback, ToolCallRequest
+from app.tools.permissions import ApprovalCallback, ApprovalDecision, ToolCallRequest
 
 if TYPE_CHECKING:
     from app.api.runtime import AgentRuntime
@@ -119,36 +122,61 @@ async def schedule_post_run(
     )
 
 
-def _answer_to_approved(answer: Any) -> bool:
-    """审批应答归一：AG-UI 的 dict 应答取 approved（含 cancelled ≡ 拒绝），旧链路是布尔。"""
+def _answer_to_decision(answer: Any) -> ApprovalDecision:
+    """审批应答 → ApprovalDecision：dict（AG-UI resume 载荷）取 approved + editedArgs。
+
+    旧链路的布尔应答没有改参；editedArgs 为空 dict / 非法形态时视为未改参。
+    """
     if isinstance(answer, dict):
-        return bool(answer.get("approved"))
-    return bool(answer)
+        approved = bool(answer.get("approved"))
+        edited = answer.get("editedArgs")
+        return ApprovalDecision(
+            approved=approved,
+            edited_args=dict(edited) if isinstance(edited, dict) and edited else None,
+        )
+    return ApprovalDecision(approved=bool(answer))
 
 
 def make_web_approval() -> ApprovalCallback:
     """Web 场景的审批回调：interrupt 挂起图，等待 Command(resume=…) 恢复。
 
-    中断载荷带 call_id（票 06）：AG-UI 线据此生成 Interrupt 的 toolCallId，
-    客户端把决定放进 resume[] 的同 id 槽位。旧链路 resume 的是布尔，不受影响。
+    中断载荷带 call_id（票 06）与 response_schema（PR2 属性级）：AG-UI 线据此生成
+    Interrupt 的 toolCallId 与 responseSchema，客户端把决定（含改参）放进 resume[]
+    的同 id 槽位。旧链路 resume 的是布尔，不受影响。
 
     interrupt 之前的代码在 resume 后会重新执行（LangGraph 语义），
     因此 ToolStart/ApprovalRequired 事件可能重发一次，前端按 call_id 幂等处理。
     """
 
-    async def _approve(request: ToolCallRequest) -> bool:
-        decision = interrupt(
+    async def _approve(request: ToolCallRequest) -> ApprovalDecision:
+        value = interrupt(
             {
                 "kind": "tool_approval",
                 "tool_name": request.tool_name,
                 "tier": request.tier,
                 "summary": request.summary(),
                 "call_id": request.call_id,
+                "response_schema": request.response_schema,
             }
         )
-        return _answer_to_approved(decision)
+        return _answer_to_decision(value)
 
     return _approve
+
+
+@dataclass
+class RunSignals:
+    """一次执行的过程信号：取消事件与限额标记（票 08；AG-UI 线消费，旧端点不读）。
+
+    cancel_event 由取消端点经 RunRegistry 置位，_run_stream 在等待点观察到后走取消收尾；
+    limit_hit 由限额中间件子类在「跳到 end」时置位，收尾据此改报 cancelled（PR2 Step 2）。
+    """
+
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    limit_hit: bool = False
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
 
 
 @dataclass
@@ -169,6 +197,9 @@ class RunScope:
     graph_agg: ExecutionGraphAggregator
     unsub: list[Callable[[], None]]
     started: float
+    # 客户端生成的执行 id（AG-UI 线必带；旧端点为空串，注册表只登记 AG-UI 的 run）
+    run_id: str = ""
+    signals: RunSignals = field(default_factory=RunSignals)
 
     def drain_bus(self) -> list[dict[str, Any]]:
         """一次性排空事件队列（AG-UI mapper 用；旧端点在主循环里逐条 get_nowait）。"""
@@ -186,6 +217,7 @@ async def open_run(
     thread_id: str,
     user_id: str,
     approval: ApprovalCallback | None,
+    run_id: str = "",
 ) -> RunScope:
     """装配一次执行的完整上下文（与旧 _stream_run 前奏逐一对应，调用方必须先 acquire 线程）。"""
     bus = EventBus()
@@ -207,11 +239,13 @@ async def open_run(
     ]
     # 读会话绑定的工作目录（供文件工具 local 模式携带；未绑定/读失败为空串）
     workspace = await load_session_workspace(runtime, thread_id)
+    signals = RunSignals()
     agent, permission_mw = runtime.build_run_agent(
         session_id=thread_id,
         event_bus=bus,
         approval=approval,
         workspace=workspace,
+        signals=signals,
     )
     config = thread_config(thread_id)
     # Langfuse 可观测：把 CallbackHandler 挂到 config.callbacks，整条链自动捕获为嵌套 trace。
@@ -243,7 +277,50 @@ async def open_run(
         graph_agg=ExecutionGraphAggregator(),
         unsub=unsub,
         started=perf_counter(),
+        run_id=run_id,
+        signals=signals,
     )
+
+
+async def load_gate_context(runtime: AgentRuntime, session_id: str) -> tuple[list[Any], int]:
+    """预判层用的会话历史与轮次计数（checkpoint 无该线程 / 读失败时视为首轮）。
+
+    原为旧 /v1/chat 线的私有 _load_gate_context，PR2 下沉到共用件（AG-UI 线同用）。
+    """
+    try:
+        entry = await runtime.checkpointer.aget_tuple(thread_config(session_id))
+    except Exception:
+        logger.warning("intent_gate_history_failed", exc_info=True)
+        return [], 1
+    if entry is None:
+        return [], 1
+    messages = list((entry.checkpoint.get("channel_values") or {}).get("messages") or [])
+    history: list[Any] = []
+    for message in messages:
+        if isinstance(message, (HumanMessage, AIMessage)) and text_of(message.content).strip():
+            history.append(message)
+    turn_count = sum(1 for message in messages if isinstance(message, HumanMessage)) + 1
+    return history[-GATE_HISTORY_LIMIT:], turn_count
+
+
+async def peek_state(
+    runtime: AgentRuntime, *, thread_id: str
+) -> tuple[Any, dict[str, Any], list[Any]]:
+    """pending 查询用的只读装配（票 12/10）：建图 + 读 checkpoint，不碰线程互斥。
+
+    关键约束：不 acquire 也不 release——release 会把活跃 run 持有的互斥错误放掉
+    （S4.5）。返回 (agent, config, messages)；state 读失败时 messages 为空列表
+    （端点返回两个空数组，不 500）。
+    """
+    agent, _ = runtime.build_run_agent(session_id=thread_id, event_bus=EventBus(), approval=None)
+    config = thread_config(thread_id)
+    messages: list[Any] = []
+    try:
+        state = await agent.aget_state(cast(RunnableConfig, config))
+        messages = list((getattr(state, "values", None) or {}).get("messages") or [])
+    except Exception:
+        logger.warning("pending_state_failed", session_id=thread_id, exc_info=True)
+    return agent, config, messages
 
 
 async def close_run(scope: RunScope) -> None:
@@ -271,12 +348,15 @@ async def finish_run(scope: RunScope, *, usage: dict[str, int] | None = None) ->
 
 __all__ = [
     "RunScope",
+    "RunSignals",
     "close_run",
     "error_payload",
     "finish_run",
+    "load_gate_context",
     "load_session_workspace",
     "make_web_approval",
     "open_run",
+    "peek_state",
     "schedule_post_run",
     "text_of",
 ]

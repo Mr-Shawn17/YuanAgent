@@ -19,77 +19,6 @@ export interface KnowledgeChunk {
   rerank_rank?: number;
 }
 
-/** SSE 帧：type 判别联合 */
-export type SseFrame =
-  | { type: "session"; session_id: string; title?: string }
-  | { type: "token"; delta: string }
-  | {
-      type: "tool_start";
-      call_id: string;
-      tool: string;
-      tier: string;
-      origin: string;
-      args: Record<string, unknown>;
-      task_id?: string;
-    }
-  | {
-      type: "tool_end";
-      call_id: string;
-      ok: boolean;
-      preview: string;
-      ms: number;
-      task_id?: string;
-    }
-  | {
-      type: "fanout_start";
-      fanout_id: string;
-      tasks: { task_id: string; agent: string; task: string }[];
-    }
-  | { type: "fanout_task_start"; fanout_id: string; task_id: string; agent: string }
-  | {
-      type: "fanout_task_end";
-      fanout_id: string;
-      task_id: string;
-      agent: string;
-      ok: boolean;
-      ms: number;
-      error: string;
-    }
-  | {
-      type: "fanout_end";
-      fanout_id: string;
-      ok_count: number;
-      fail_count: number;
-      ms: number;
-    }
-  | {
-      type: "delegate_start";
-      delegate_id: string;
-      agent: string;
-      task: string;
-    }
-  | {
-      type: "delegate_end";
-      delegate_id: string;
-      agent: string;
-      ok: boolean;
-      ms: number;
-      error: string;
-    }
-  | {
-      type: "approval_required";
-      run_id: string;
-      call_id: string;
-      tool: string;
-      tier: string;
-      reason: string;
-    }
-  | { type: "citation"; items: KnowledgeChunk[] }
-  | { type: "memory_recalled"; count: number }
-  | { type: "usage"; tokens_in: number; tokens_out: number }
-  | { type: "done"; session_id: string }
-  | { type: "error"; code: string; message: string; status?: number };
-
 /** GET /v1/sessions 单条会话 */
 export interface SessionInfo {
   thread_id: string;
@@ -112,6 +41,8 @@ export interface SessionMessage {
   content: string;
   /** 执行链路图谱（assistant 消息，后端落库的完成态快照；无委派时为 null） */
   graph?: ExecutionGraphModel | null;
+  /** 思考文本（票 09，PR3：旧消息/无思考轮为 null/缺省，前端按「无」处理） */
+  reasoning?: string | null;
 }
 
 /** 前端展示用：一次工具调用的完整轨迹 */
@@ -164,6 +95,10 @@ export interface GraphToolNode {
   status: GraphNodeStatus;
   ms?: number;
   preview?: string;
+  /** 工具入参（TOOL_CALL_ARGS 整份解析；泳道内与主轨迹同源） */
+  args?: Record<string, unknown>;
+  /** 权限档位（yuan.tool_started 信封） */
+  tier?: string;
   /** 进入 running 的客户端时间戳，驱动实时计时 */
   startedAt?: number;
 }
@@ -206,15 +141,25 @@ export interface ChatMessage {
   usage?: { tokensIn: number; tokensOut: number };
   error?: string;
   streaming?: boolean;
+  /** 思考文本（REASONING_* 流式拼接；快照 ReasoningMessage 回填同源，票 09） */
+  reasoning?: string;
+  /** 中性收尾标记（票 08：cancelled→stopped、断流→disconnected；两者不得呈现为成功/失败） */
+  stopped?: "stopped" | "disconnected";
   /** 执行链路图（本轮有子 Agent 委派时非空，含 fan_out 并行与串行 delegate） */
   graph?: ExecutionGraphModel;
 }
 
-/** 待审批请求（approval_required 帧） */
-export interface PendingApproval {
-  runId: string;
-  callId: string;
+/** 待决中断（审批 / 意图追问共用，票 06/07） */
+export interface PendingInterrupt {
+  interruptId: string;
+  /** 审批类中断对应的工具调用 id；追问类为空 */
+  callId?: string;
+  /** 工具名（追问为「意图追问」） */
   tool: string;
   tier: string;
+  /** tool_call / input_required */
   reason: string;
+  message: string;
+  /** 属性级应答 schema（改参表单与追问选择部件的渲染依据） */
+  responseSchema?: Record<string, unknown>;
 }

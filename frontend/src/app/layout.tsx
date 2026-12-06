@@ -3,8 +3,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "阿元 · 日常聊天 Agent",
-  description: "集成工具、RAG 与 MCP 的日常聊天智能体",
+  title: "阿元 · Agent 控制台",
+  description: "集成工具、RAG 与多智能体编排的日常聊天智能体",
 };
 
 export default function RootLayout({
@@ -14,7 +14,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="zh-CN">
-      <body className="antialiased">{children}</body>
+      <body className="bg-canvas text-ink antialiased">{children}</body>
     </html>
   );
 }

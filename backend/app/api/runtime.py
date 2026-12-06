@@ -3,14 +3,12 @@
 设计对齐 cli.py 的 _chat_loop：checkpointer/store/MCP/模型是进程级共享资源，
 而 EventBus、ToolContext、中间件与编译后的图按请求新建（成本低、无跨会话串扰）。
 HITL 审批从 CLI 的同步询问换成 LangGraph 的 interrupt()/Command(resume=...)：
-审批回调里 interrupt 挂起图，前端 POST /v1/chat/{run_id}/approve 后恢复执行。
+AG-UI 线由 routes_agui 的 resume 载荷恢复执行（旧 /v1/chat 端点已在 PR4 下线）。
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,7 +24,7 @@ from langchain_core.tools import BaseTool
 from app.agents.builder import build_agent
 from app.agents.subagents import apply_routing, load_routing_config, routing_note
 from app.api.local_hub import LocalTaskHub
-from app.api.run_support import make_web_approval
+from app.api.run_support import RunSignals, make_web_approval
 from app.core.config import AgentFileConfig, Settings
 from app.core.events import EventBus
 from app.core.logging import get_logger
@@ -43,25 +41,40 @@ from app.middleware.telemetry import TelemetryMiddleware
 from app.middleware.tool_permission import ToolAuditWriter, ToolPermissionMiddleware
 from app.skills import load_skills
 from app.tools.base import ToolContext
-from app.tools.permissions import ApprovalCallback, PermissionTier
+from app.tools.permissions import ApprovalCallback, PermissionTier, extract_tool_args_schema
 from app.tools.registry import build_tools
 
 logger = get_logger(__name__)
 
 # 等待在途记忆抽取任务的最长秒数（与 CLI 的 MEMORY_FLUSH_TIMEOUT 一致）
 EXTRACTION_FLUSH_TIMEOUT = 30.0
-# 待审批 run 的存活时间：超时后 approve 返回 404（图仍挂在 checkpoint 里，不丢数据）
-PENDING_RUN_TTL = 3600.0
 
 
 @dataclass(slots=True)
-class PendingRun:
-    """一个等待审批恢复的 run。"""
+class ActiveRun:
+    """一个正在流式执行的 run：取消端点据 runId 找到线程与信号（票 08）。
+
+    仅 AG-UI 线登记；流结束（任意结局）即由调用方注销。
+    """
 
     run_id: str
     thread_id: str
-    user_id: str
-    created_at: float
+    signals: RunSignals
+
+
+@dataclass(slots=True)
+class SyntheticPending:
+    """一条图外合成的挂起追问（票 07，进程内单副本内存态）。
+
+    追问轮图不跑：原始用户消息不在 checkpoint 里，由本记录保存并在续跑时补回
+    （确认项 E）；重启即丢失（票 07 已接受，用户重问即可）。
+    """
+
+    interrupt_id: str
+    response_schema: dict[str, Any]
+    question: str
+    original_messages: list[dict[str, Any]]
+    question_message_id: str
 
 
 class RunRegistry:
@@ -72,16 +85,18 @@ class RunRegistry:
     """
 
     def __init__(self) -> None:
-        self._pending: dict[str, PendingRun] = {}
         self._active_threads: set[str] = set()
         # 每个 thread 已发过 TOOL_CALL_START 的 call_id：AG-UI 线续跑时 LangGraph 会
         # 重放审批之前的代码，同一 call_id 的 tool_start 会再来一次，不能重复开场（票 15）。
         # 重启后由 mapper 从 checkpoint 懒重建（resume 半边；pending 查询半边归 PR2）
         self._announced: dict[str, set[str]] = {}
+        # AG-UI 活跃 run：runId → 线程与取消信号（/v1/agui/{runId}/cancel 用）
+        self._active_runs: dict[str, ActiveRun] = {}
+        # 合成 pending（票 07）：thread → 挂起追问（checkpoint tasks ∪ 内存集合判挂起）
+        self._synthetic: dict[str, SyntheticPending] = {}
 
     def acquire(self, thread_id: str) -> bool:
         """占住一个线程的执行权；已有活跃 run 时返回 False（调用方回 409）。"""
-        self._purge_expired()
         if thread_id in self._active_threads:
             return False
         self._active_threads.add(thread_id)
@@ -101,26 +116,84 @@ class RunRegistry:
         """run 成功收尾或出错后清空该线程集合（失败只清当前线程，不影响别的会话）。"""
         self._announced.pop(thread_id, None)
 
-    def register_pending(self, thread_id: str, user_id: str) -> str:
-        """图被 interrupt 挂起后登记 run_id，供 approve 端点换取 thread_id。"""
-        run_id = uuid.uuid4().hex
-        self._pending[run_id] = PendingRun(
-            run_id=run_id,
-            thread_id=thread_id,
-            user_id=user_id,
-            created_at=time.time(),
-        )
-        return run_id
+    def register_active(self, run_id: str, thread_id: str, signals: RunSignals) -> None:
+        """登记一个正在流式执行的 AG-UI run（cancel 端点的查找表）。"""
+        self._active_runs[run_id] = ActiveRun(run_id=run_id, thread_id=thread_id, signals=signals)
 
-    def pop_pending(self, run_id: str) -> PendingRun | None:
-        self._purge_expired()
-        return self._pending.pop(run_id, None)
+    def pop_active(self, run_id: str) -> ActiveRun | None:
+        """流结束（任意结局）后注销活跃 run。"""
+        return self._active_runs.pop(run_id, None)
 
-    def _purge_expired(self) -> None:
-        deadline = time.time() - PENDING_RUN_TTL
-        expired = [key for key, run in self._pending.items() if run.created_at < deadline]
-        for key in expired:
-            del self._pending[key]
+    def request_cancel(self, run_id: str) -> bool:
+        """对活跃 run 置取消信号；runId 未知或已结束返回 False（端点回 404）。"""
+        run = self._active_runs.get(run_id)
+        if run is None:
+            return False
+        run.signals.request_cancel()
+        return True
+
+    def set_synthetic(self, thread_id: str, pending: SyntheticPending) -> None:
+        """登记一条合成 pending（追问中断，图不跑）。"""
+        self._synthetic[thread_id] = pending
+
+    def get_synthetic(self, thread_id: str) -> SyntheticPending | None:
+        return self._synthetic.get(thread_id)
+
+    def pop_synthetic(self, thread_id: str) -> SyntheticPending | None:
+        """续跑作答或放弃后清除该线程的合成 pending。"""
+        return self._synthetic.pop(thread_id, None)
+
+
+class _SignalToolCallLimitMiddleware(ToolCallLimitMiddleware[Any, Any]):
+    """工具限额中间件的信号版（票 08）：钩子「跳到 end」时置位限额信号。
+
+    signals=None（旧端点）时行为与基类完全一致；AG-UI 线传入 RunScope.signals，
+    收尾据 limit_hit 改报 cancelled outcome（确认项 I 的说明文本补发也在收尾做）。
+    """
+
+    def __init__(self, *, signals: RunSignals | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._signals = signals
+
+    def _mark(self) -> None:
+        if self._signals is not None:
+            self._signals.limit_hit = True
+
+    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        result = super().after_model(state, runtime)
+        if isinstance(result, dict) and result.get("jump_to") == "end":
+            self._mark()
+        return result
+
+    async def aafter_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        result = await super().aafter_model(state, runtime)
+        if isinstance(result, dict) and result.get("jump_to") == "end":
+            self._mark()
+        return result
+
+
+class _SignalModelCallLimitMiddleware(ModelCallLimitMiddleware[Any, Any]):
+    """模型限额中间件的信号版（票 08）：钩子「跳到 end」时置位限额信号，同上。"""
+
+    def __init__(self, *, signals: RunSignals | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._signals = signals
+
+    def _mark(self) -> None:
+        if self._signals is not None:
+            self._signals.limit_hit = True
+
+    def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        result = super().before_model(state, runtime)
+        if isinstance(result, dict) and result.get("jump_to") == "end":
+            self._mark()
+        return result
+
+    async def abefore_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        result = await super().abefore_model(state, runtime)
+        if isinstance(result, dict) and result.get("jump_to") == "end":
+            self._mark()
+        return result
 
 
 def make_audit_writer(database: Database | None) -> ToolAuditWriter | None:
@@ -139,6 +212,7 @@ def make_audit_writer(database: Database | None) -> ToolAuditWriter | None:
         approved_by_user: bool,
         latency_ms: int,
         error_message: str | None,
+        edited_args_redacted: dict[str, Any] | None = None,
     ) -> None:
         async with db.session() as session:
             await SessionRepo(session).record_tool_audit(
@@ -150,6 +224,7 @@ def make_audit_writer(database: Database | None) -> ToolAuditWriter | None:
                 approved_by_user=approved_by_user,
                 latency_ms=latency_ms,
                 error_message=error_message,
+                edited_args_redacted=edited_args_redacted,
             )
 
     return _write
@@ -194,8 +269,13 @@ class AgentRuntime:
         event_bus: EventBus,
         approval: ApprovalCallback | None,
         workspace: str = "",
+        signals: RunSignals | None = None,
     ) -> tuple[Any, ToolPermissionMiddleware]:
-        """按请求装配一个 agent（中间件顺序与 CLI 完全一致），返回 (agent, 权限中间件)。"""
+        """按请求装配一个 agent（中间件顺序与 CLI 完全一致），返回 (agent, 权限中间件)。
+
+        signals：过程信号（取消事件 + 限额标记）。旧端点不传（None），限额中间件
+        行为不变；AG-UI 线传入后限额「跳到 end」会置位，收尾改报 cancelled（票 08）。
+        """
         user_id = self.user_id
         # 技能目录：进程级加载一次（启动到重启之间技能集合不变），空目录不装配
         skill_catalog = load_skills()
@@ -232,12 +312,21 @@ class AgentRuntime:
             registry.tiers.update(routing.delegate_tiers)
             routing_notes = routing_note(routing, routing_config)
 
+        # 属性级 responseSchema（票 06，PR2）：工具名 → {"properties","required"} 提取，
+        # 权限中间件构造 ToolCallRequest 时据此生成（无 schema 退回常量）
+        tool_schemas = {
+            str(tool.name): schema
+            for tool in registry.tools
+            if (schema := extract_tool_args_schema(tool)) is not None
+        }
         limits = self.agent_config.limits
-        tool_limit_mw = ToolCallLimitMiddleware(
+        tool_limit_mw = _SignalToolCallLimitMiddleware(
+            signals=signals,
             run_limit=limits.max_tool_calls_per_turn,
             exit_behavior="end",
         )
-        model_limit_mw = ModelCallLimitMiddleware(
+        model_limit_mw = _SignalModelCallLimitMiddleware(
+            signals=signals,
             run_limit=limits.max_model_calls_per_turn,
             exit_behavior="end",
         )
@@ -246,6 +335,7 @@ class AgentRuntime:
             approval=approval,
             audit_writer=make_audit_writer(self.database),
             event_bus=event_bus,
+            tool_schemas=tool_schemas,
         )
         persona = self.agent_config.persona
         persona_mw = PersonaMiddleware(
@@ -330,10 +420,12 @@ class AgentRuntime:
 
 __all__ = [
     "EXTRACTION_FLUSH_TIMEOUT",
-    "PENDING_RUN_TTL",
+    "ActiveRun",
     "AgentRuntime",
-    "PendingRun",
     "RunRegistry",
+    "SyntheticPending",
     "make_audit_writer",
     "make_web_approval",
 ]
+
+# 信号版限额中间件不进 __all__（装配内部使用；测试经 runtime_mod 直接引用）
