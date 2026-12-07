@@ -37,7 +37,6 @@ from app.agents.state import initial_state_fields
 from app.agents.subagents import apply_routing, load_routing_config, routing_note
 from app.core.config import Settings, get_agent_config, get_settings
 from app.core.errors import AppError
-from app.sandbox.pool import get_pool
 from app.core.events import (
     AgentEvent,
     ApprovalDecidedEvent,
@@ -67,6 +66,7 @@ from app.middleware.skill import make_skill_middleware
 from app.middleware.telemetry import TelemetryMiddleware
 from app.middleware.tool_permission import ToolAuditWriter, ToolPermissionMiddleware
 from app.observability import make_callbacks
+from app.sandbox.pool import get_pool
 from app.skills import SkillCatalog, load_skills
 from app.tools.base import ToolContext
 from app.tools.permissions import ToolCallRequest
@@ -284,6 +284,7 @@ def _make_audit_writer(database: Database) -> ToolAuditWriter:
         approved_by_user: bool,
         latency_ms: int,
         error_message: str | None,
+        edited_args_redacted: dict[str, Any] | None = None,
     ) -> None:
         async with database.session() as session:
             await SessionRepo(session).record_tool_audit(
@@ -295,6 +296,7 @@ def _make_audit_writer(database: Database) -> ToolAuditWriter:
                 approved_by_user=approved_by_user,
                 latency_ms=latency_ms,
                 error_message=error_message,
+                edited_args_redacted=edited_args_redacted,
             )
 
     return _write

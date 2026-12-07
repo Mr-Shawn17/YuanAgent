@@ -23,7 +23,7 @@ from langgraph.errors import GraphInterrupt
 from app.agents.builder import thread_config
 from app.agents.state import initial_state_fields
 from app.api.deps import get_runtime
-from app.api.routes_chat import error_payload, schedule_post_run, text_of
+from app.api.run_support import error_payload, schedule_post_run, text_of
 from app.api.runtime import AgentRuntime, make_web_approval
 from app.api.schemas import OpenAIChatRequest, OpenAIMessage
 from app.api.sse import SSE_HEADERS, with_heartbeat

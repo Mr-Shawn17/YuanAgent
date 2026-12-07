@@ -293,9 +293,11 @@ python -m runner run
 
 | 端点                          | 方法   | 说明                                                                                   |
 | --------------------------- | ---- | ------------------------------------------------------------------------------------ |
-| `/v1/chat`                  | POST | SSE 流式对话；事件流含 `tool_start` / `approval_required` / `tool_end` / `citation` / token 等 |
-| `/v1/chat/{run_id}/approve` | POST | 审批回调：`call_id` + `decision`（allow / deny）                                            |
+| `/v1/agui`                  | POST | **AG-UI 1.0 主端点**：SSE 事件流（RUN_STARTED / TEXT_MESSAGE_* / TOOL_CALL_* / REASONING_* / RUN_FINISHED 等）；审批/追问以 interrupt outcome 挂起，同端点带 `resume` 数组一次续跑全部待决 |
+| `/v1/agui/{run_id}/cancel`  | POST | 停止一个在途 run（服务端取消；前端停止按钮走这里）                                                          |
+| `/v1/sessions/{id}/pending` | GET  | 挂起中的审批/追问与当轮消息（刷新恢复用）                                                                |
 | `/v1/sessions`              | GET  | 会话列表                                                                                 |
+| `/v1/sessions/{id}/messages` | GET | 会话历史回放（user/assistant 文本 + 执行链路图谱 + 思考）                                              |
 | `/v1/workspaces`            | GET  | 在线执行器上报的可用工作目录列表（网页目录选择器用）                                                          |
 | `/v1/sessions/{id}/workspace` | GET/PUT | 读取 / 绑定会话的工作目录（PUT body：`{"workspace": "D:\\路径"}`）                                |
 | `/v1/chat/completions`      | POST | **OpenAI 兼容端点**，任何 OpenAI SDK 把 `base_url` 指到本服务即可                                   |

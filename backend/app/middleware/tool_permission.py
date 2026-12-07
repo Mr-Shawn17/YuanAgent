@@ -22,12 +22,19 @@ from app.core.events import (
     current_task_id,
 )
 from app.core.logging import get_logger
-from app.db.models import AUDIT_STATUS_DENIED, AUDIT_STATUS_ERROR, AUDIT_STATUS_OK
+from app.db.models import (
+    AUDIT_STATUS_CANCELLED,
+    AUDIT_STATUS_DENIED,
+    AUDIT_STATUS_ERROR,
+    AUDIT_STATUS_OK,
+)
 from app.tools.permissions import (
     TIER_WRITE,
     ApprovalCallback,
+    ApprovalDecision,
     PermissionTier,
     ToolCallRequest,
+    approval_response_schema,
     requires_confirmation,
 )
 
@@ -83,6 +90,7 @@ class ToolAuditWriter(Protocol):
         approved_by_user: bool,
         latency_ms: int,
         error_message: str | None,
+        edited_args_redacted: dict[str, Any] | None = None,
     ) -> None: ...
 
 
@@ -212,6 +220,7 @@ class ToolPermissionMiddleware(AgentMiddleware):
         audit_writer: ToolAuditWriter | None = None,
         event_bus: EventBus | None = None,
         origin: str = "builtin",
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         super().__init__()
         self._tiers: dict[str, PermissionTier] = dict(tiers or {})
@@ -220,6 +229,8 @@ class ToolPermissionMiddleware(AgentMiddleware):
         self._event_bus = event_bus
         # 事件来源标记：主图为 builtin，子 Agent 为 subagent:<name>（P6'）
         self._origin = origin
+        # 工具名 → {"properties","required"}：属性级 responseSchema 生成用（票 06，PR2）
+        self._tool_schemas: dict[str, dict[str, Any]] = dict(tool_schemas or {})
         self._audit_tasks: set[asyncio.Task[None]] = set()
 
     def tier_of(self, tool_name: str) -> PermissionTier:
@@ -254,6 +265,8 @@ class ToolPermissionMiddleware(AgentMiddleware):
         )
 
         approved_by_user = False
+        # 改参应答（PR2）：read 档/自动拒绝路径恒为 None；仅改参批准时非空
+        edited_args: dict[str, Any] | None = None
         if requires_confirmation(tier):
             if self._approval is None:
                 reason = "当前未配置审批人（无人值守模式），已自动拒绝。"
@@ -282,7 +295,13 @@ class ToolPermissionMiddleware(AgentMiddleware):
                     )
                 )
                 return denied
-            decision = ToolCallRequest(tool_name=tool_name, tier=tier, tool_args=tool_args)
+            decision = ToolCallRequest(
+                tool_name=tool_name,
+                tier=tier,
+                tool_args=tool_args,
+                call_id=call_id,
+                response_schema=approval_response_schema(self._tool_schemas.get(tool_name)),
+            )
             await self._emit(
                 ApprovalRequiredEvent(
                     call_id=call_id,
@@ -291,13 +310,26 @@ class ToolPermissionMiddleware(AgentMiddleware):
                     summary=decision.summary(),
                 )
             )
-            approved_by_user = await self._approval(decision)
+            # 应答两种形态（PR2）：布尔（CLI / 旧链路）或 ApprovalDecision（改参批准）
+            answer: bool | ApprovalDecision = await self._approval(decision)
+            if isinstance(answer, ApprovalDecision):
+                approved_by_user = answer.approved
+                edited_args = answer.edited_args
+            else:
+                approved_by_user = bool(answer)
+            if not approved_by_user:
+                # 拒绝时附带 editedArgs 一律忽略（票 06：拒绝不生效、不落库）
+                edited_args = None
             await self._emit(
                 ApprovalDecidedEvent(
-                    call_id=call_id, tool_name=tool_name, approved=approved_by_user
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    approved=approved_by_user,
+                    edited_args=edited_args,
                 )
             )
             if not approved_by_user:
+                # 拒绝时忽略 editedArgs（票 06：拒绝不落库、不生效）——edited_args 保持 None
                 reason = "用户拒绝了本次调用。"
                 self._schedule_audit(
                     session_id=session_id,
@@ -322,9 +354,33 @@ class ToolPermissionMiddleware(AgentMiddleware):
                 )
                 return denied
 
+        # 改参批准（票 06，PR2）：handler 前整份替换工具入参——editedArgs 是完整入参，
+        # 不是合并；审计的 args_redacted 恒记实际执行参数（有修改即 edited）
+        effective_redacted = redacted
+        if approved_by_user and edited_args is not None:
+            request.tool_call = {**request.tool_call, "args": dict(edited_args)}
+            tool_args = dict(edited_args)
+            effective_redacted = redact_args(tool_args)
+
         started = perf_counter()
         try:
             result = await handler(request)
+        except asyncio.CancelledError:
+            # 取消/断流级联到此（票 08）：尽力补写 cancelled 审计后原样抛出，
+            # 不发 tool_end 事件——事件收口由 mapper 的 on_cancel 统一生成
+            latency_ms = int((perf_counter() - started) * 1000)
+            self._schedule_audit(
+                session_id=session_id,
+                tool_name=tool_name,
+                tier=tier,
+                status=AUDIT_STATUS_CANCELLED,
+                args_redacted=effective_redacted,
+                approved_by_user=approved_by_user,
+                latency_ms=latency_ms,
+                error_message="用户停止或连接中断，工具执行被取消",
+                edited_args_redacted=redact_args(edited_args) if edited_args is not None else None,
+            )
+            raise
         except Exception as exc:
             latency_ms = int((perf_counter() - started) * 1000)
             self._schedule_audit(
@@ -332,10 +388,11 @@ class ToolPermissionMiddleware(AgentMiddleware):
                 tool_name=tool_name,
                 tier=tier,
                 status=AUDIT_STATUS_ERROR,
-                args_redacted=redacted,
+                args_redacted=effective_redacted,
                 approved_by_user=approved_by_user,
                 latency_ms=latency_ms,
                 error_message=f"{type(exc).__name__}: {exc}"[:ERROR_MESSAGE_LIMIT],
+                edited_args_redacted=redact_args(edited_args) if edited_args is not None else None,
             )
             await self._emit(
                 ToolEndEvent(
@@ -355,10 +412,11 @@ class ToolPermissionMiddleware(AgentMiddleware):
             tool_name=tool_name,
             tier=tier,
             status=status,
-            args_redacted={**redacted, **_result_artifact(result)},
+            args_redacted={**effective_redacted, **_result_artifact(result)},
             approved_by_user=approved_by_user,
             latency_ms=latency_ms,
             error_message=error_message,
+            edited_args_redacted=redact_args(edited_args) if edited_args is not None else None,
         )
         await self._emit(
             ToolEndEvent(
@@ -399,6 +457,7 @@ class ToolPermissionMiddleware(AgentMiddleware):
         approved_by_user: bool,
         latency_ms: int,
         error_message: str | None,
+        edited_args_redacted: dict[str, Any] | None = None,
     ) -> None:
         writer = self._audit_writer
         if writer is None:
@@ -415,6 +474,7 @@ class ToolPermissionMiddleware(AgentMiddleware):
                     approved_by_user=approved_by_user,
                     latency_ms=latency_ms,
                     error_message=error_message,
+                    edited_args_redacted=edited_args_redacted,
                 )
             except Exception:
                 logger.warning(

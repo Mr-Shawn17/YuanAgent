@@ -1,8 +1,9 @@
-"""API 驱动的端到端验证：发消息 → SSE → 自动审批 danger 工具 → 流结束。
+"""API 驱动的端到端验证（AG-UI 协议）：发消息 → 事件流 → 自动审批 danger 工具 → 流结束。
 
-验证点（2026-11-08 死锁修复回归）：
-- delegate_to_env 审批后，子 Agent 内的 git_clone 经 hub.dispatch_threadsafe
-  下发 runner 并可靠返回（修复前：概率性永久挂起）。
+验证点（2026-11-08 死锁修复回归；PR4 起走 /v1/agui，原 /v1/chat 已下线）：
+- delegate_to_env 审批后（RUN_FINISHED interrupt outcome → resume payload approved），
+  子 Agent 内的 git_clone 经 hub.dispatch_threadsafe 下发 runner 并可靠返回
+  （修复前：概率性永久挂起）。
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import json
 import sys
 import urllib.request
+import uuid
 from collections.abc import Iterator
 from typing import Any
 
@@ -47,52 +49,69 @@ def read_sse(resp: Any) -> Iterator[dict]:
                     pass
 
 
-def main() -> int:
-    # ① 发起对话
-    req = post("/v1/chat", {"message": MESSAGE, "session_id": ""})
-    resp = urllib.request.urlopen(req, timeout=600)
+def run_turn(payload: dict, *, tools: list[str], tokens: list[str]) -> list[dict]:
+    """跑一轮 AG-UI 流：累积工具事件与文本，返回本轮 interrupt 列表（空=自然结束）。"""
+    resp = urllib.request.urlopen(post("/v1/agui", payload), timeout=600)
+    interrupts: list[dict] = []
+    for ev in read_sse(resp):
+        etype = ev.get("type", "")
+        if etype == "TOOL_CALL_START":
+            tools.append(f"start:{ev.get('toolCallName')}")
+        elif etype == "TOOL_CALL_END":
+            tools.append(f"end:{ev.get('toolCallId')}")
+        elif etype == "TEXT_MESSAGE_CONTENT":
+            tokens.append(str(ev.get("delta", "")))
+        elif etype == "RUN_FINISHED":
+            outcome = ev.get("outcome") or {}
+            if outcome.get("type") == "interrupt":
+                interrupts = list(outcome.get("interrupts") or [])
+    return interrupts
 
-    approvals: list[dict] = []
+
+def main() -> int:
+    thread_id = uuid.uuid4().hex
+    tools: list[str] = []
     tokens: list[str] = []
-    tool_events: list[str] = []
-    final_text = ""
-    # ② 流内自动审批：最多 6 次（delegate_to_env → 内层 git_clone/install_deps…）
+    approvals = 0
+    # ① 发起对话；② 流内自动审批：最多 6 次（delegate_to_env → 内层 git_clone/install_deps…）
+    payload: dict = {
+        "threadId": thread_id,
+        "runId": uuid.uuid4().hex,
+        "messages": [{"id": uuid.uuid4().hex, "role": "user", "content": MESSAGE}],
+        "tools": [],
+        "context": [],
+    }
     for _round in range(6):
-        pending: dict | None = None
-        for frame in read_sse(resp):
-            ftype = frame.get("type", "")
-            if ftype == "approval_required":
-                pending = frame
-                approvals.append(frame)
-                print(f"[审批请求] {frame.get('tool')} call={frame.get('call_id')}")
-                break
-            if ftype == "tool_start":
-                tool_events.append(f"start:{frame.get('tool')}")
-            elif ftype == "tool_end":
-                tool_events.append(f"end:{frame.get('tool')}")
-            elif ftype == "run_id":
-                pass  # run_id 帧已由 approval_required.run_id 覆盖
-            elif ftype == "token":
-                tokens.append(str(frame.get("delta", "")))
-            elif ftype == "done":
-                final_text = str(frame.get("text", ""))
-        if pending is None:
+        interrupts = run_turn(payload, tools=tools, tokens=tokens)
+        if not interrupts:
             break  # 流自然结束
-        # ③ 批准并继续读同一条 SSE
-        resp.close()
-        req2 = post(
-            f"/v1/chat/{pending['run_id']}/approve",
-            {"decision": "allow", "call_id": pending["call_id"]},
-        )
-        resp = urllib.request.urlopen(req2, timeout=600)
+        approvals += 1
+        for it in interrupts:
+            print(f"[审批请求] {it.get('message', '')[:80]}")
+        # ③ 全部待决一次 resume 批准（规范：一次 resume 覆盖全部中断）
+        payload = {
+            "threadId": thread_id,
+            "runId": uuid.uuid4().hex,
+            "messages": [],
+            "resume": [
+                {
+                    "interruptId": it["id"],
+                    "status": "resolved",
+                    "payload": {"approved": True},
+                }
+                for it in interrupts
+            ],
+            "tools": [],
+            "context": [],
+        }
 
     print("=== 工具事件 ===")
-    for item in tool_events:
+    for item in tools:
         print(" ", item)
-    print("=== 审批次数 ===", len(approvals))
+    print("=== 审批次数 ===", approvals)
     print("=== 最终回复 ===")
-    print(final_text or "".join(tokens)[:800])
-    return 0 if final_text or tokens else 1
+    print("".join(tokens)[:800])
+    return 0 if tokens else 1
 
 
 if __name__ == "__main__":

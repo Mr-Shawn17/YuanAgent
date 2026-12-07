@@ -5,7 +5,7 @@ run_intent_gate = 快判（predict_intent）→ 三段判定（decide）→ 兜�
 - ESCALATE → note：把 top-k 候选与触发信号作为强提示带回（D9：回落不丢弃 fast 结果）；
 - CLARIFY  → short_reply：追问/转人工文本，短路本轮（不进主 Agent，零 main 成本）。
 
-调用方按三消费分支处理（cli.py / routes_chat.py）：
+调用方按三消费分支处理（cli.py / routes_agui.py）：
 1. skipped=True（intent.enabled=false）→ 行为与现状完全一致；
 2. short_reply 非空 → 直接把文本作为助手回复返回，不调主 Agent；
 3. 否则 → 把 note 写进本轮 state.intent_note（经 IntentNoteMiddleware 注入
@@ -18,7 +18,7 @@ run_intent_gate = 快判（predict_intent）→ 三段判定（decide）→ 兜�
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -40,7 +40,12 @@ GATE_HISTORY_LIMIT = 8
 
 
 class IntentGateResult(BaseModel):
-    """一轮的预判门控结果（调用方按 skipped / short_reply / note 三分支消费）。"""
+    """一轮的预判门控结果（调用方按 skipped / short_reply / note 三分支消费）。
+
+    PR2：clarify_action 区分追问与转人工（票 07）——「ask」= 追问（AG-UI 线合成
+    input_required 中断，图不跑）；「handoff」= 转人工（纯文本 success 收尾）。
+    非 CLARIFY 分支为 None。
+    """
 
     skipped: bool = False
     verdict: IntentVerdict | None = None
@@ -50,6 +55,30 @@ class IntentGateResult(BaseModel):
     note: str = ""
     # 非空表示本轮短路：直接把该文本作为助手回复返回（追问/转人工），不调主 Agent
     short_reply: str = ""
+    clarify_action: Literal["ask", "handoff"] | None = None
+
+
+def clarify_response_schema(verdict: IntentVerdict) -> dict[str, Any]:
+    """追问中断的 responseSchema（票 07 + PR2 确认项 F）：choice 枚举 + freeText。
+
+    enum = 当轮 top-k 候选意图标签 + 「其他」；自由文本放 freeText（choice 恒为
+    枚举值之一，载荷始终符合 schema，通用表单客户端可渲染）。
+    """
+    prediction = verdict.prediction
+    labels: list[str] = []
+    if prediction is not None:
+        for item in prediction.top_k:
+            label = INTENT_LABELS.get(item.intent, item.intent.value)
+            if label not in labels:
+                labels.append(label)
+    return {
+        "type": "object",
+        "properties": {
+            "choice": {"type": "string", "enum": [*labels, "其他"]},
+            "freeText": {"type": "string"},
+        },
+        "required": ["choice"],
+    }
 
 
 def _direct_note(verdict: IntentVerdict) -> str:
@@ -145,6 +174,7 @@ async def run_intent_gate(
             tier=tier,
             reasons=decision.reasons,
             short_reply=outcome.reply,
+            clarify_action=outcome.action,
         )
     # 意图已明确（DIRECT/ESCALATE）：解除挂起的追问
     resolved_tracker.resolve(session_id)
@@ -156,4 +186,9 @@ async def run_intent_gate(
     return IntentGateResult(verdict=verdict, tier=tier, reasons=decision.reasons, note=note)
 
 
-__all__ = ["GATE_HISTORY_LIMIT", "IntentGateResult", "run_intent_gate"]
+__all__ = [
+    "GATE_HISTORY_LIMIT",
+    "IntentGateResult",
+    "clarify_response_schema",
+    "run_intent_gate",
+]

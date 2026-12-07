@@ -66,11 +66,16 @@ class ApprovalRequiredEvent(AgentEvent):
 
 @dataclass(frozen=True)
 class ApprovalDecidedEvent(AgentEvent):
-    """审批结果：approved=False 时工具不会被执行。"""
+    """审批结果：approved=False 时工具不会被执行。
+
+    edited_args：改参批准时携带（票 06，PR2）——mapper 据此在 yuan.approval_decided
+    信封带上 editedArgs；拒绝/未改参为 None。
+    """
 
     call_id: str
     tool_name: str
     approved: bool
+    edited_args: dict[str, Any] | None = None
 
     @property
     def type(self) -> str:
@@ -157,7 +162,10 @@ class FanoutTaskStartEvent(AgentEvent):
 
 @dataclass(frozen=True)
 class FanoutTaskEndEvent(AgentEvent):
-    """fan_out 批次内单个子任务结束：ok=False 时 error 为失败原因摘要。"""
+    """fan_out 批次内单个子任务结束：ok=False 时 error 为失败原因摘要。
+
+    reasoning（票 09，PR3）：子 Agent 的整段思考（确认项 E），随事件进图谱快照节点。
+    """
 
     fanout_id: str
     task_id: str
@@ -165,6 +173,7 @@ class FanoutTaskEndEvent(AgentEvent):
     ok: bool
     latency_ms: int = 0
     error: str = ""
+    reasoning: str = ""
 
     @property
     def type(self) -> str:
@@ -191,11 +200,13 @@ class DelegateStartEvent(AgentEvent):
 
     与 fan_out 的区别：单任务、串行、无并行批次概念；前端据此画成
     「主 Agent → 子 Agent」的独立节点（与 fan_out 并行图并列）。
+    description（PR3）：子 Agent 描述，SUBAGENT_STARTED 的 description 字段取它。
     """
 
     delegate_id: str
     agent: str
     task: str = ""
+    description: str = ""
 
     @property
     def type(self) -> str:
@@ -204,13 +215,17 @@ class DelegateStartEvent(AgentEvent):
 
 @dataclass(frozen=True)
 class DelegateEndEvent(AgentEvent):
-    """串行委派结束：ok=False 时 error 为失败原因摘要。"""
+    """串行委派结束：ok=False 时 error 为失败原因摘要。
+
+    reasoning（票 09，PR3）：子 Agent 的整段思考（确认项 E），随事件进图谱快照节点。
+    """
 
     delegate_id: str
     agent: str
     ok: bool
     latency_ms: int = 0
     error: str = ""
+    reasoning: str = ""
 
     @property
     def type(self) -> str:
@@ -288,7 +303,7 @@ def make_event_logger(
 
     供 CLI 与 SSE 两条链路复用——订阅到 EventBus 后，工具调用、子 Agent
     拆分（fan_out/delegate）等事件会自动落盘，便于事后排查完整调用链。
-    用户问题本身由入口层（routes_chat.chat / cli）单独记一条，本处理器只
+    用户问题本身由入口层（routes_agui / cli）单独记一条，本处理器只
     负责过程事件，避免重复。
 
     记录的事件类型与字段（日志量已控制，不落大段 args/preview 全文）：

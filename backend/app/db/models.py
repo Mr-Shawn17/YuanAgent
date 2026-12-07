@@ -26,6 +26,8 @@ LANGGRAPH_MANAGED_TABLES: frozenset[str] = frozenset(
 AUDIT_STATUS_OK = "ok"
 AUDIT_STATUS_DENIED = "denied"
 AUDIT_STATUS_ERROR = "error"
+# 取消/断流时在途工具的补写状态（票 08：尽力补写，CancelledError 竞态下偶尔丢失可接受）
+AUDIT_STATUS_CANCELLED = "cancelled"
 
 # 消息角色取值
 ROLE_USER = "user"
@@ -94,6 +96,9 @@ class Message(Base):
     # 执行链路图（主 Agent → 子 Agent → 工具 → 汇总）的最终完成态快照，
     # 供历史回放渲染图谱（结构与前端 ExecutionGraphModel 对应，dict 形式存 JSON）
     execution_graph: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # 思考文本（票 09，PR3）：一轮内几段思考按序拼接，记在该轮最后一条 assistant 行
+    # （与 tokens、execution_graph 同粒度）；迁移 0005
+    reasoning: Mapped[str | None] = mapped_column(MEDIUMTEXT, nullable=True)
     tokens_in: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_out: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -128,6 +133,8 @@ class ToolAudit(Base):
     tool_name: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     tier: Mapped[str] = mapped_column(String(16), nullable=False)
     args_redacted: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    # 用户改后的参数（脱敏）：有修改才非空（票 06，迁移 0004）
+    edited_args_redacted: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     approved_by_user: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -138,6 +145,7 @@ class ToolAudit(Base):
 
 
 __all__ = [
+    "AUDIT_STATUS_CANCELLED",
     "AUDIT_STATUS_DENIED",
     "AUDIT_STATUS_ERROR",
     "AUDIT_STATUS_OK",

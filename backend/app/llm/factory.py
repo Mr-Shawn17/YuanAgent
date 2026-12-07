@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage
-from langchain_openai import ChatOpenAI
 
 from app.core.config import ModelProfile, Settings, get_settings
 from app.core.errors import ConfigError, LLMError
+from app.llm.reasoning_capture import ReasoningChatOpenAI
 
 _MODEL_CACHE: dict[str, BaseChatModel] = {}
 
@@ -40,7 +40,7 @@ def get_chat_model(
     if cache and cached is not None:
         return cached
 
-    model: BaseChatModel = ChatOpenAI(
+    model: BaseChatModel = ReasoningChatOpenAI(
         base_url=profile.base_url,
         api_key=profile.api_key.get_secret_value(),
         model=profile.model,
